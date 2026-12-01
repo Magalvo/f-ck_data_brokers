@@ -59,7 +59,9 @@ class Case(unittest.TestCase):
         env = mock.patch.dict(os.environ, {'FDB_HOME': self.folder.name})
         env.start()
         self.addCleanup(env.stop)
-        for key in ('FDB_SMTP_HOST', 'FDB_SMTP_PORT', 'FDB_SMTP_SSL', 'FDB_SMTP_PASS', 'FDB_SMTP_USER', 'FDB_IMAP_HOST'):
+        for key in ('FDB_SMTP_HOST', 'FDB_SMTP_PORT', 'FDB_SMTP_SSL', 'FDB_SMTP_CA_FILE', 'FDB_SMTP_PASS', 'FDB_SMTP_USER',
+                    'FDB_IMAP_HOST', 'FDB_IMAP_PORT', 'FDB_IMAP_TLS', 'FDB_IMAP_CA_FILE', 'FDB_IMAP_AUTHSERV_ID',
+                    'FDB_IMAP_USER', 'FDB_IMAP_PASS'):
             os.environ.pop(key, None)
         self.state = fdb.load()
         # The tests build their own lists; the platform file shipped with the tool is used only by the tests that say so.
@@ -173,6 +175,8 @@ class Case(unittest.TestCase):
             'Your request has been denied.': 'refused',
             'Thank you for contacting us. We have received your request. Ticket 48213.': 'received',
             'Greetings from the support team.': 'unclear',
+            'Your privacy request has been processed.': 'unclear',
+            'We have opted you out of future sales.': 'unclear',
             # Replies that were once misread. A wrong "no record" would close a request that is still open.
             'We do not have sufficient information to verify your identity. Please provide additional information.': 'wants_details',
             'Your data will be deleted within 45 days.': 'received',
@@ -407,7 +411,8 @@ class Case(unittest.TestCase):
         ref, broker = request['ref'], self.state['brokers'][request['broker']]
         draft = fdb.prepare(self.state, 1)[0]
         domain = broker['email'].split('@')[1]
-        box = {b'1': self.raw_mail('Privacy Team <noreply@' + domain + '>', 'Re: ' + request['subject'], '<p>Your information <b>has&nbsp;been deleted</b>. We&#39;re done.</p>', '<one@example.com>', True),
+        auth = {'Authentication-Results': 'mx.example.com; dmarc=pass (p=reject) header.from=' + domain}
+        box = {b'1': self.raw_mail('Privacy Team <noreply@' + domain + '>', 'Re: ' + request['subject'], '<p>Your information <b>has&nbsp;been deleted</b>. We&#39;re done.</p>', '<one@example.com>', True, headers=auth),
                b'2': self.raw_mail('helper@somewhere-else.example', 'Re: ' + request['subject'], 'Please send a copy of your passport.', '<two@example.com>'),
                b'3': self.raw_mail(self.state['profile']['email'], request['subject'], 'my own letter', '<three@example.com>'),
                b'4': None}  # a match whose body never comes back
@@ -417,11 +422,16 @@ class Case(unittest.TestCase):
             fdb.inbox(self.state, 'app-password-for-test', Mailbox)
         self.assertEqual(calls, [])
         os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
+        os.environ['FDB_IMAP_AUTHSERV_ID'] = 'mx.example.com'
         with self.assertRaises(fdb.Oops):
             fdb.inbox(self.state, 'wrong', Mailbox)
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
         self.assertEqual([item['kind'] for item in found], ['done', 'stranger'])
         self.assertEqual(request['state'], 'done', 'the reply from the broker\'s own domain was acted on; the stranger\'s was not')
+        evidence = fdb.request_history(self.state, ref)['evidence']
+        self.assertEqual((evidence[1]['message_id'], evidence[1]['authentication']), ('<one@example.com>', 'dmarc_pass'))
+        self.assertIn('has been deleted', evidence[1]['excerpt'])
+        self.assertEqual(evidence[2]['review'], 'pending')
         self.assertIn('somewhere-else.example', found[1]['meaning'])
         # It only looks: the folder is opened read-only, messages are peeked at, and only its own references are searched for.
         self.assertIn(('select', 'INBOX', True), calls)
@@ -450,10 +460,13 @@ class Case(unittest.TestCase):
 
         bounce = EmailMessage()
         bounce['From'], bounce['Subject'], bounce['Message-ID'] = 'Mail Delivery Subsystem <mailer-daemon@mail.example.com>', 'Delivery Status Notification (Failure)', '<bounce@example.com>'
+        bounce['Authentication-Results'] = 'mx.example.com; dmarc=pass header.from=mail.example.com'
+        fdb.add_evidence(dead, fdb.now(), event='sent', source='smtp', to='privacy@broker2.example.com', message_id='<outbound@example.com>')
         bounce.set_content("Address not found. Your message wasn't delivered to privacy@broker2.example.com because the address couldn't be found.")
-        bounce.add_attachment('From: x\nSubject: ' + dead['subject'] + '\n', subtype='rfc822-headers')
+        bounce.add_attachment('From: x\nSubject: ' + dead['subject'] + '\nMessage-ID: <outbound@example.com>\n', subtype='rfc822-headers')
         reply = EmailMessage()
         reply['From'], reply['Subject'], reply['Message-ID'] = 'privacy@broker3.example.com', 'Identity Verification Required', '<reply@example.com>'
+        reply['Authentication-Results'] = 'mx.example.com; dmarc=pass header.from=broker3.example.com'
         reply.set_content("Please respond to this email with a copy of your driver's license or passport.\n\n> Subject: " + quiet['subject'])
         # Mail from the broker's domain that does not name the request may be about something else entirely.
         receipt = EmailMessage()
@@ -510,6 +523,7 @@ class Case(unittest.TestCase):
                 return imap_heads(box, number, arrived) if what.startswith('(INTERNALDATE') else ('OK', [(b'x', box[number]), b')'])
 
         os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
+        os.environ['FDB_IMAP_AUTHSERV_ID'] = 'mx.example.com'
         self.addCleanup(os.environ.pop, 'FDB_IMAP_HOST', None)
         shared = mock.patch.object(fdb, 'SHARED_MAIL', fdb.SHARED_MAIL | {'freemail.example.com'})
         shared.start()
@@ -518,7 +532,7 @@ class Case(unittest.TestCase):
         self.assertEqual([(item['ref'], item['kind']) for item in found], [(dead['ref'], 'bounced'), (quiet['ref'], 'wants_id'), (quiet['ref'], 'unconfirmed'), (quiet['ref'], 'delayed')])
         self.assertEqual(dead['state'], 'bounced', 'the bounce is matched by the copy of the letter it carries')
         self.assertIn('I do not agree to send one', found[1]['answer']['body'], 'the reply that names the request only in its quote is answered like any other')
-        self.assertEqual((found[2]['reads_as'], found[2]['answer']), ('done', None))
+        self.assertEqual((found[2]['reads_as'], found[2]['answer']), ('unclear', None))
         self.assertNotIn(quiet['state'], ('done', 'bounced'), 'neither the delay nor the receipt closed the request')
         self.assertFalse({b'11', b'12', b'13'} & set(fetched[1:]), 'a shared domain, a free mail domain and mail from before the letter are not downloaded')
         self.assertEqual(len(searched), 1)
@@ -624,8 +638,14 @@ class Case(unittest.TestCase):
         third = fdb.read_reply(self.state, ref, 'We still require your photo ID.')
         self.assertIsNone(third['answer'], 'the notice is never repeated')
         self.assertEqual(fdb.chase(self.state)['complaints'], [], 'not before the notice period ends')
-        self.state['requests'][ref]['notice_due'] = fdb.now() - 1
-        complaint = fdb.chase(self.state)['complaints'][0]
+        sent_at = fdb.now() + 30 * fdb.DAY
+        with mock.patch.object(fdb, 'now', return_value=sent_at):
+            self.assertEqual(fdb.chase(self.state)['complaints'], [], 'a draft notice never starts the clock')
+            fdb.mark_sent(self.state, [ref])
+            self.assertEqual(request['notice_due'], sent_at + fdb.NOTICE_DAYS * fdb.DAY)
+            self.assertEqual(fdb.chase(self.state)['complaints'], [])
+        with mock.patch.object(fdb, 'now', return_value=request['notice_due']):
+            complaint = fdb.chase(self.state)['complaints'][0]
         self.assertEqual(complaint['regulator'], 'the California Privacy Protection Agency')
         self.assertIn('https://cppa.ca.gov/webapplications/complaint', complaint['how'])
 
@@ -697,8 +717,8 @@ class Case(unittest.TestCase):
         """Issue #44: "send" printed its help and stopped for any address outside the few providers it knows."""
         fdb.set_profile(self.state, 'Avery Exampleton', 'avery@example.org', '', '', '', 'other')
         fdb.import_registry(self.state, REGISTRY)
-        fdb.prepare(self.state, 1)
         for typed, host in (('mail.example.org', ('mail.example.org', 587)), ('', None)):
+            fdb.prepare(self.state, 1)
             seen, server, no_wait = self.mail_server()
             asked, answers = [], iter([typed])
             with server, no_wait, mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as shown, \
@@ -789,9 +809,55 @@ class Case(unittest.TestCase):
         self.assertIn('1798.105', first.get_content())
         self.assertEqual(len(done), 3)
         self.assertEqual({r['state'] for r in self.state['requests'].values()}, {'sent'})
+        stored = fdb.request_history(fdb.load(), done[0])['evidence'][0]
+        self.assertEqual((stored['event'], stored['source'], stored['to'], stored['message_id']),
+                         ('sent', 'smtp', str(first['To']), str(first['Message-ID'])))
         self.assertNotIn('app-password-for-test', Path(self.folder.name, 'state.json').read_text(encoding='utf-8'), 'the password is never saved')
         with server, no_wait:
             self.assertEqual(fdb.send_all(self.state), [], 'nothing is sent twice')
+
+    def test_bridge_transports_use_configured_tls_before_authenticating(self):
+        self.person('eu')
+        fdb.prepare(self.state, 1)
+        cafile = str(Path(self.folder.name) / 'cert.pem')
+        settings = {'FDB_SMTP_HOST': '127.0.0.1', 'FDB_SMTP_PORT': '1025', 'FDB_SMTP_CA_FILE': cafile,
+                    'FDB_IMAP_HOST': '127.0.0.1', 'FDB_IMAP_PORT': '1143', 'FDB_IMAP_TLS': 'starttls',
+                    'FDB_IMAP_CA_FILE': cafile}
+        context = ssl.create_default_context()
+        imap_error = fdb.imaplib.IMAP4.error
+        seen, server, no_wait = self.mail_server()
+        with server, no_wait, mock.patch.dict(os.environ, settings), \
+                mock.patch.object(fdb.ssl, 'create_default_context', return_value=context) as tls, \
+                mock.patch.object(fdb.imaplib, 'IMAP4') as imap_plain, \
+                mock.patch.object(fdb.imaplib, 'IMAP4_SSL') as imap_ssl:
+            imap_plain.error = imap_error
+            fdb.send_all(self.state, 1, 'app-password-for-test')
+            self.assertEqual(seen['host'], ('127.0.0.1', 1025))
+            self.assertIs(seen['tls'], context)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+            box = imap_plain.return_value.__enter__.return_value
+            box.search.return_value = ('OK', [b''])
+            self.assertEqual(fdb.inbox(self.state, 'app-password-for-test'), [])
+            imap_plain.assert_called_once_with('127.0.0.1', 1143)
+            self.assertEqual(box.method_calls[:3], [mock.call.starttls(ssl_context=context),
+                                                     mock.call.login('avery@example.com', 'app-password-for-test'),
+                                                     mock.call.select('INBOX', readonly=True)])
+
+            box.reset_mock()
+            box.starttls.side_effect = ssl.SSLCertVerificationError('certificate mismatch')
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                fdb.inbox(self.state, 'app-password-for-test')
+            box.login.assert_not_called()
+            imap_ssl.assert_not_called()
+
+            os.environ['FDB_IMAP_TLS'] = 'ssl'
+            secure = imap_ssl.return_value.__enter__.return_value
+            secure.search.return_value = ('OK', [b''])
+            self.assertEqual(fdb.inbox(self.state, 'app-password-for-test'), [])
+            imap_ssl.assert_called_once_with('127.0.0.1', 1143, ssl_context=context)
+            secure.starttls.assert_not_called()
+            self.assertEqual(tls.call_args_list, [mock.call(cafile=cafile)] * 4)
 
     def test_a_connection_lost_half_way_never_causes_a_second_copy(self):
         fdb.set_profile(self.state, 'Avery Exampleton', 'avery@gmail.com', '', '', '', 'other')
@@ -922,8 +988,14 @@ class Case(unittest.TestCase):
         self.assertEqual(len(fdb.chase(self.state)['reminders']), 1)
         self.assertEqual([m['label'] for m in self.state['mail']], ['reminder'])
         self.assertEqual(fdb.chase(self.state)['complaints'], [], 'not straight after the reminder')
-        request['reminded'] = fdb.now() - 15 * fdb.DAY
-        complaint = fdb.chase(self.state)['complaints'][0]
+        sent_at = fdb.now() + 30 * fdb.DAY
+        with mock.patch.object(fdb, 'now', return_value=sent_at):
+            self.assertEqual(fdb.chase(self.state), {'reminders': [], 'complaints': []})
+            fdb.mark_sent(self.state, [request['ref']])
+            self.assertEqual(request['reminded'], sent_at)
+            self.assertEqual(fdb.chase(self.state)['complaints'], [])
+        with mock.patch.object(fdb, 'now', return_value=sent_at + fdb.SILENCE_DAYS * fdb.DAY):
+            complaint = fdb.chase(self.state)['complaints'][0]
         self.assertEqual(complaint['why'], 'never answered, even after a reminder')
         self.assertEqual(complaint['regulator'], 'the Office of the Privacy Commissioner of Canada')
         # With no law behind the request there is nobody to report to.
@@ -935,6 +1007,26 @@ class Case(unittest.TestCase):
         quiet.update(due_at=fdb.now() - 40 * fdb.DAY, reminded=fdb.now() - 30 * fdb.DAY)
         self.assertEqual(fdb.chase(state)['complaints'], [])
 
+    def test_a_closed_request_loses_its_pending_mail_without_recording_a_send(self):
+        request = self.sent_request('california')
+        ref = request['ref']
+        request['due_at'] = fdb.now() - 1
+        fdb.chase(self.state)
+        old_queue = list(self.state['mail'])
+        self.assertEqual([item['label'] for item in old_queue], ['reminder'])
+        fdb.read_reply(self.state, ref, 'Your personal data has been deleted.')
+        self.assertEqual(request['state'], 'done')
+        self.assertEqual(self.state['mail'], [])
+        self.assertNotIn('reminded', request)
+
+        # Older state files could retain a reminder after closing the request.
+        self.state['mail'] = old_queue
+        fdb.save(self.state)
+        restored = fdb.load()
+        self.assertEqual(restored['mail'], [])
+        self.assertEqual(fdb.unsent(restored), [])
+        self.assertEqual(fdb.record_sent(restored, ['all']), [])
+
     def test_a_broker_that_wrote_back_is_never_told_it_did_not_answer(self):
         request = self.sent_request('california')
         fdb.read_reply(self.state, request['ref'], 'To process your request, please provide a copy of a government-issued photo ID.')
@@ -942,8 +1034,9 @@ class Case(unittest.TestCase):
         reminder = fdb.chase(self.state)['reminders'][0]
         self.assertNotIn('no answer', reminder['body'], 'they did answer: a broker could wave the reminder away on that')
         self.assertIn('you have not confirmed that it was carried out', reminder['body'])
-        request['reminded'] = fdb.now() - 40 * fdb.DAY
-        self.assertEqual(fdb.chase(self.state)['complaints'][0]['why'], 'did not carry it out, even after a reminder')
+        fdb.mark_sent(self.state, [request['ref']])
+        with mock.patch.object(fdb, 'now', return_value=request['reminded'] + fdb.SILENCE_DAYS * fdb.DAY):
+            self.assertEqual(fdb.chase(self.state)['complaints'][0]['why'], 'did not carry it out, even after a reminder')
 
     def test_without_a_connection_the_list_shipped_with_the_tool_is_used(self):
         if not fdb.BUNDLED_LIST.exists():
@@ -1561,10 +1654,15 @@ class Case(unittest.TestCase):
             fdb.set_profile(self.state, 'Avery Exampleton', 'avery@gmail.com', 'Sampleville', 'CA', 'USA', 'california')
             seen, server, no_wait = self.mail_server()
             with server, no_wait, mock.patch.dict(os.environ, {'FDB_SMTP_PASS': 'app-password-for-test'}):
-                sent = fdb.routine(self.state, 0, send=True)
-            self.assertEqual(len(sent['sent']), len(seen['messages']))
-            self.assertGreater(len(seen['messages']), 0)
-            self.assertEqual(sent['waiting_to_send'], 0)
+                skipped = fdb.routine(self.state, 0, send=True)
+                self.assertEqual(skipped['sent'], [])
+                self.assertEqual(seen['messages'], [])
+                sent = fdb.routine(self.state, 2, send=True)
+            self.assertEqual(len(seen['messages']), 2)
+            self.assertEqual(sent['sent'][0], ref + ' (reminder)')
+            self.assertEqual(len(sent['sent']), 2)
+            self.assertGreater(sent['waiting_to_send'], 0)
+            self.assertIn('reminded', self.state['requests'][ref])
             fdb.save(self.state)
             with contextlib.redirect_stdout(io.StringIO()) as shown:
                 self.assertEqual(fdb.main(['auto', '--limit', '2']), 0)
@@ -1598,7 +1696,8 @@ class Case(unittest.TestCase):
         self.assertEqual(self.state.get('mail', []), [])
         self.assertEqual(fdb.unsent(self.state), [])
         self.assertEqual(sheet['state'], 'form')
-        self.assertTrue(sheet.get('reminded'))
+        self.assertTrue(sheet.get('form_reminder'))
+        self.assertNotIn('reminded', sheet, 'the form has not been submitted')
         page = Path(fdb.home(), 'outbox', 'forms.html').read_text(encoding='utf-8')
         self.assertIn('Form Only Broker Inc', page)
         self.assertIn('<small>reminder</small>', page)
@@ -1634,12 +1733,14 @@ class Case(unittest.TestCase):
         request = self.sent_request('california')
         ref, broker = request['ref'], self.state['brokers'][request['broker']]
         domain = broker['email'].split('@')[1]
+        auth = 'mx.example.com; dmarc=pass header.from=' + domain
         box = {
-            b'1': self.raw_mail('privacy@' + domain, 'Re: ' + request['subject'], 'We have received your request. Ticket 101.', None, headers={'Date': 'Mon, 30 Nov 2026 10:00:00 +0000', 'X-Server-Tag': 'fetch-1'}),
-            b'2': self.raw_mail('privacy@' + domain, 'Re: ' + request['subject'], 'Your information has been deleted.', '   ', headers={'Date': 'Mon, 30 Nov 2026 10:05:00 +0000'}),
+            b'1': self.raw_mail('privacy@' + domain, 'Re: ' + request['subject'], 'We have received your request. Ticket 101.', None, headers={'Date': 'Mon, 30 Nov 2026 10:00:00 +0000', 'X-Server-Tag': 'fetch-1', 'Authentication-Results': auth}),
+            b'2': self.raw_mail('privacy@' + domain, 'Re: ' + request['subject'], 'Your information has been deleted.', '   ', headers={'Date': 'Mon, 30 Nov 2026 10:05:00 +0000', 'Authentication-Results': auth}),
         }
         Mailbox, _ = self.imap_server({ref: box})
         os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
+        os.environ['FDB_IMAP_AUTHSERV_ID'] = 'mx.example.com'
         found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
         self.assertEqual([item['kind'] for item in found], ['received', 'done'])
         self.assertEqual(request['state'], 'done')
@@ -1670,6 +1771,190 @@ class Case(unittest.TestCase):
         self.assertEqual([item['kind'] for item in found], ['stranger', 'stranger', 'stranger'])
         self.assertEqual((sheet['state'], emailed['state']), ('sent', 'sent'))
         self.assertIn('an unknown address', found[0]['meaning'])
+
+    def test_inbox_persists_unverified_and_partial_replies_for_local_review(self):
+        request = self.sent_request('eu')
+        ref = request['ref']
+        sender = self.state['brokers'][request['broker']]['email']
+        domain = sender.split('@')[1]
+        subject = 'Re: ' + request['subject']
+        claim = 'Your personal data has been deleted.'
+        box = {
+            b'1': self.raw_mail(sender, subject, claim, '<without-auth@example.com>'),
+            b'2': self.raw_mail(sender, subject, claim, '<wrong-server@example.com>', headers={
+                'Authentication-Results': 'outside.example.com; dmarc=pass header.from=' + domain}),
+            b'3': self.raw_mail(sender, subject, claim, '<comment@example.com>', headers={
+                'Authentication-Results': 'mx.example.com; dmarc=fail (nested (test); dmarc=pass header.from=' + domain + ') header.from=' + domain}),
+            b'4': self.raw_mail(sender, subject, claim + ' We could not delete all records.', '<partial@example.com>', headers={
+                'Authentication-Results': 'mx.example.com; dmarc=pass header.from=' + domain}),
+        }
+        Mailbox, _ = self.imap_server({ref: box})
+        os.environ['FDB_IMAP_HOST'] = 'imap.example.com'
+        os.environ['FDB_IMAP_AUTHSERV_ID'] = 'mx.example.com'
+        found = fdb.inbox(self.state, 'app-password-for-test', Mailbox)
+        self.assertEqual([item['kind'] for item in found], ['unauthenticated'] * 3 + ['partial'])
+        self.assertEqual(request['state'], 'sent')
+        self.assertFalse(any(item['answer'] for item in found))
+        fdb.save(self.state)
+        self.assertEqual(fdb.status(fdb.load())['review_pending'][ref], [2, 3, 4, 5])
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(fdb.main(['request', ref]), 0)
+        evidence = json.loads(shown.getvalue())['evidence']
+        self.assertIn('could not delete all records', evidence[-1]['excerpt'])
+        self.assertEqual(evidence[0]['to'], sender)
+        self.assertEqual(evidence[0]['source'], 'manual')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['review', ref, '3', '--dismiss']), 0)
+        reply_file = Path(self.folder.name) / 'verified.txt'
+        reply_file.write_text('We hold no personal data matching your information.', encoding='utf-8')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['review', ref, '2', '--file', str(reply_file)]), 0)
+        saved = fdb.load()
+        history = fdb.request_history(saved, ref)
+        self.assertEqual(history['state'], 'no_record')
+        self.assertEqual(history['evidence'][1]['reviewed_as'], 6)
+        self.assertEqual(history['evidence'][2]['review'], 'dismissed')
+        self.assertEqual(history['evidence'][-1]['source'], 'manual')
+        self.assertEqual(fdb.status(saved)['review_pending'][ref], [4, 5])
+
+    def test_listing_verification_records_observations_without_changing_the_request(self):
+        from email.message import Message
+
+        request = self.sent_request('eu')
+        ref = request['ref']
+        url = 'https://broker1.example.com/people/sample'
+        fdb.save(self.state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['listing', ref, url, '--match', 'Avery Exampleton', '--match', 'Sampleville',
+                                       '--absent', 'This listing was removed']), 0)
+
+        def response(status, content, **fields):
+            headers = Message()
+            headers['Content-Type'] = 'text/html; charset=utf-8'
+            for key, value in fields.items():
+                headers[key] = value
+            return mock.Mock(status=status, headers=headers, read=mock.Mock(return_value=content.encode('utf-8')))
+
+        cases = [
+            (response(404, '<p>Not found</p>'), 'inconclusive'),
+            (response(200, '<script>Avery Exampleton</script><div hidden><p>Avery Exampleton</p></div><p>Sampleville</p>'), 'inconclusive'),
+            (response(200, '<h1>Avery <b>Exampleton</b></h1><p>Sampleville</p>'), 'visible'),
+            (response(404, '<title>Just a moment...</title>'), 'inconclusive'),
+            (response(200, '<h1>Avery Exampleton</h1><p>Sampleville</p>', **{'cf-mitigated': 'challenge'}), 'inconclusive'),
+            (response(302, '', Location='https://outside.example.com/'), 'inconclusive'),
+            (response(403, 'Access denied'), 'inconclusive'),
+            (response(429, 'Too many requests'), 'inconclusive'),
+            (TimeoutError(), 'inconclusive'),
+            (response(200, '<p>This listing was removed</p>'), 'not_visible'),
+            (response(410, '<p>Gone</p>'), 'not_visible'),
+        ]
+        with mock.patch.object(fdb, 'PublicListingConnection') as connect:
+            connect.return_value.getresponse.side_effect = [page for page, _ in cases]
+            for _, expected in cases:
+                with contextlib.redirect_stdout(io.StringIO()) as shown:
+                    self.assertEqual(fdb.main(['verify', ref]), 0)
+                self.assertEqual(json.loads(shown.getvalue())[0]['result'], expected)
+            self.assertEqual(connect.call_count, len(cases), 'each check connects just once without following redirects')
+            self.assertEqual(connect.return_value.request.call_args.args[:2], ('GET', '/people/sample'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['listing', ref, url, '--remove']), 0)
+        history = fdb.request_history(fdb.load(), ref)
+        self.assertEqual(history['state'], 'sent')
+        self.assertEqual(history['listings'], [])
+        observations = [event for event in history['evidence'] if event['event'] == 'listing_check']
+        self.assertEqual([event['result'] for event in observations], [result for _, result in cases])
+        self.assertTrue(all(event['url'] == url and event['at'].endswith('Z') for event in observations))
+        self.assertNotIn('Just a moment', json.dumps(history), 'the page content is not persisted')
+
+    def test_auto_checks_a_registered_listing_again_after_a_broker_declaration(self):
+        request = self.sent_request('eu')
+        ref = request['ref']
+        url = 'https://broker1.example.com/people/sample'
+        fdb.register_listing(self.state, ref, url, ['Avery Exampleton'])
+        with mock.patch.object(fdb, 'load_brokers', return_value={'new': 0}), mock.patch.object(fdb, 'fetch_listing') as fetch:
+            fdb.routine(self.state, 0)
+            fetch.assert_not_called()
+            fetch.return_value = (200, 'avery exampleton', '')
+            self.assertEqual(fdb.routine(self.state, 0, verify=True)['listing_checks'][0]['result'], 'visible')
+            self.assertEqual(fdb.routine(self.state, 0, verify=True)['listing_checks'], [])
+            fdb.read_reply(self.state, ref, 'Your personal data has been deleted.')
+            fetch.return_value = (404, 'not found', '')
+            self.assertEqual(fdb.routine(self.state, 0, verify=True)['listing_checks'][0]['result'], 'not_visible')
+            self.assertEqual(fdb.routine(self.state, 0, verify=True)['listing_checks'], [])
+            fdb.register_listing(self.state, ref, url, ['Different marker'])
+            self.assertEqual(fdb.routine(self.state, 0, verify=True)['listing_checks'][0]['result'], 'inconclusive')
+        with self.assertRaises(fdb.Oops):
+            fdb.register_listing(self.state, ref, 'http://broker1.example.com/people/sample', ['Avery Exampleton'])
+        with mock.patch.object(fdb.socket, 'getaddrinfo', return_value=[(None, None, None, '', ('127.0.0.1', 443))]), \
+                mock.patch.object(fdb.socket, 'create_connection') as connect:
+            with self.assertRaises(OSError):
+                fdb.PublicListingConnection('broker1.example.com').connect()
+            connect.assert_not_called()
+
+    def test_pilot_restricts_the_full_flow_to_approved_brokers_and_destinations(self):
+        self.person('eu')
+        fdb.set_profile(self.state, 'Avery Exampleton', 'alias@example.com', 'Sampleville', '', '', 'eu')
+        outsider, unrelated = fdb.prepare(self.state, 2)
+        fdb.mark_sent(self.state, [outsider['ref']])
+        fdb.read_reply(self.state, outsider['ref'], 'Please send a copy of your passport.')
+        unreachable = 'https://outside.example.com/people/sample'
+        fdb.register_listing(self.state, outsider['ref'], unreachable, ['Avery Exampleton'])
+        chosen = fdb.find_brokers(self.state, 'Example Broker 19')['brokers'][0]['id']
+        self.state['brokers']['form-pilot'] = {'name': 'Form Broker', 'email': '', 'website': 'https://formonly.example.com/privacy'}
+        fdb.save(self.state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['pilot', chosen, 'form-pilot']), 0)
+        state = fdb.load()
+        with self.assertRaises(fdb.Oops):
+            fdb.configure_pilot(state, list(state['brokers'])[:6])
+        self.assertEqual(set(state['pilot']), {chosen, 'form-pilot'})
+        with mock.patch.object(fdb, 'load_brokers') as refresh:
+            batch = fdb.routine(state)
+            refresh.assert_not_called()
+        self.assertEqual((batch['letters_written'], batch['forms_waiting'], batch['waiting_to_send']), (1, 1, 1))
+        selected = next(request for request in state['requests'].values() if request['broker'] == chosen)
+        ref = selected['ref']
+        self.assertEqual([item['ref'] for item in fdb.pilot_report(state)['email_queue']], [ref])
+        recipient = state['brokers'][chosen]['email']
+        state['brokers'][chosen]['email'] = 'updated@broker19.example.com'
+        self.assertEqual(fdb.unsent(state), [], 'a changed destination needs explicit reapproval')
+        self.assertEqual(fdb.record_sent(state, ['all']), [], 'even manual bulk recording stays within the approved queue')
+        self.assertEqual(state['requests'][unrelated['ref']]['state'], 'draft')
+        state['brokers'][chosen]['email'] = recipient
+        url = 'https://broker19.example.com/people/sample'
+        fdb.register_listing(state, ref, url, ['Avery Exampleton'])
+        with mock.patch.object(fdb, 'fetch_listing', return_value=(200, 'avery exampleton', '')) as fetch:
+            self.assertEqual(fdb.verify_listings(state, scheduled=True)[0]['result'], 'visible')
+            fetch.assert_called_once_with(url)
+        seen, server, no_wait = self.mail_server()
+        with server, no_wait, mock.patch.dict(os.environ, {'FDB_SMTP_HOST': 'smtp.example.com', 'FDB_SMTP_USER': 'relay@example.com'}):
+            self.assertEqual(fdb.send_all(state, 5, 'app-password-for-test'), [ref])
+        self.assertEqual(len(seen['messages']), 1)
+        self.assertEqual(seen['messages'][0]['To'], recipient)
+        self.assertEqual(seen['messages'][0]['From'], 'alias@example.com')
+        self.assertEqual(seen['login'][0], 'relay@example.com')
+        self.assertNotIn('relay@example.com', json.dumps(fdb.load()))
+
+        domain = fdb.email_domain(recipient)
+        auth = {'Authentication-Results': 'mx.example.com; dmarc=pass header.from=' + domain}
+        confirmed = self.raw_mail(recipient, 'Re: ' + selected['subject'], 'Your personal data has been deleted.', headers=auth)
+        unrelated_reply = self.raw_mail(recipient, 'Re: ' + outsider['subject'], 'Unrelated reply.')
+        Mailbox, calls = self.imap_server({ref: {b'1': confirmed}, outsider['ref']: {b'2': unrelated_reply}})
+        config = {'FDB_IMAP_HOST': 'imap.example.com', 'FDB_IMAP_USER': 'mailbox@example.com',
+                  'FDB_IMAP_PASS': 'app-password-for-test', 'FDB_IMAP_AUTHSERV_ID': 'mx.example.com', 'FDB_SMTP_PASS': 'unused-password'}
+        with mock.patch.dict(os.environ, config):
+            self.assertEqual([reply['ref'] for reply in fdb.inbox(state, connect=Mailbox)], [ref])
+        self.assertIn(('login', 'mailbox@example.com', 'app-password-for-test'), calls)
+        with mock.patch.object(fdb, 'fetch_listing', return_value=(410, 'gone', '')):
+            self.assertEqual(fdb.verify_listings(state, scheduled=True)[0]['result'], 'not_visible')
+        self.assertEqual(fdb.request_history(state, ref)['state'], 'done')
+        fdb.save(state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fdb.main(['pilot', '--pause']), 0)
+        paused = fdb.load()
+        self.assertEqual(paused['pilot'], {})
+        self.assertEqual(fdb.unsent(paused), [])
+        self.assertEqual(fdb.available_forms(paused), [])
 
     def test_cli_forms_supports_match(self):
         self.person('california')

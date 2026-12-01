@@ -98,13 +98,67 @@ python fuck_data_brokers.py auto
 
 It refreshes the broker list, writes the next 20 letters, writes reminders for brokers that are late, and rebuilds your send page. Run it as often as you like; it never writes to the same broker twice. Add `--send` and it also sends, using the app password in the `FDB_SMTP_PASS` environment variable.
 
+With `--send`, `--limit` caps the total number of emails attempted in one run, including follow-ups. Follow-ups go first. Reminder and final notice deadlines start when the mail server accepts the message or when you record the send yourself.
+
 Run it once a week and the whole list is covered in a few months without you thinking about it. On Linux or macOS, add a line to your crontab. On Windows, create a weekly task in Task Scheduler that runs the same command.
 
 ```
 0 9 * * 1  python3 /path/to/fuck_data_brokers.py auto
 ```
 
-It can read the replies too. `python fuck_data_brokers.py inbox`, or `auto --inbox`, signs in to your mailbox with the same app password, only looks, and acts only on mail from the broker's own domain that names your request. No app password? Paste each reply into `reply`.
+It can read replies using `python fuck_data_brokers.py inbox` or `auto --inbox`. These commands open the mailbox read-only using `FDB_IMAP_PASS` or, by default, the SMTP app password. To enable automatic decisions on replies from the broker's domain, set `FDB_IMAP_AUTHSERV_ID` to the authentication service identifier your receiving provider documents. Use it only if the provider removes incoming copies of `Authentication-Results` that claim that identifier. Automatic decisions require a reported DMARC pass for the sender's domain and a reply that identifies the request. Unverified or ambiguous replies go to review. No app password? Paste a checked reply into `reply`.
+
+Use `status` for pending review references, and `request req-1a2b3c4d` for the local record of sends, replies and evidence. After checking a reply in your mailbox, use `review req-1a2b3c4d 2` and paste the full text, or pass `--dismiss` for an unrelated message. Replace `2` with the evidence number shown by `request`. The record keeps sender and recipient metadata, message references and short, normalized excerpts in `state.json`. Requests created before evidence tracking retain their existing status and log.
+
+## Recheck a public listing
+
+While the listing is still visible, record its exact HTTPS address and distinctive text from the page. Repeat `--match` if you need more than one phrase to identify the right listing.
+
+```
+python fuck_data_brokers.py listing req-1a2b3c4d https://broker.example/people/profile --match "Full name" --match "City"
+python fuck_data_brokers.py verify req-1a2b3c4d
+```
+
+Verification records the time, URL and observable result. A previous visible observation is required before an HTTP 404, HTTP 410 or a matching `--absent "exact not-found message"` can support “no longer visible.” Blocks, challenges, redirects and pages without sufficient evidence are inconclusive. The checker reads the direct response without signing in or running JavaScript. The observed status applies to that URL at the time checked.
+
+Add `--verify` to `auto` to collect the first observation and recheck when a deletion or no-record reply is recorded. Each run checks up to five due URLs. It retries an inconclusive observation, or a listing that remains visible after a reply, after at least a day. Use `listing REFERENCE URL --remove` to stop checking a URL while keeping its history.
+
+## Run a pilot with an email alias
+
+The broker catalog identifies companies and contacts. To establish a public listing before writing to a company, use that company's public search or another source you already trust and register the exact listing URL for verification.
+
+Use a separate `FDB_HOME` for the pilot if you already have another profile. Run `setup` with the alias you want on your requests. Leave the optional second email blank if you want to disclose only the alias. Load the catalog with `brokers` and look up the companies with `find "broker name"`. Use the IDs shown by `find`.
+
+```
+python fuck_data_brokers.py pilot BROKER_ID
+python fuck_data_brokers.py auto
+python fuck_data_brokers.py pilot
+```
+
+The first command approves the current contact destinations for the selected IDs, up to five. The second prepares local drafts and pages. The third shows the selected brokers, links each one to its request references, and shows the email queue. Check the recipients and drafts before using `send` or submitting any form. In a pilot profile, `auto` uses the locally loaded catalog and follows only selected brokers. If a contact changes, review the new destination and supply the full selection again to approve it. Use `pilot --pause` to empty the selection while keeping the profile restricted.
+
+The sending service must let the authenticated account send as the alias. Set `FDB_SMTP_HOST` and `FDB_SMTP_USER` when the service or login differs from the alias. If replies arrive in a separate mailbox, set `FDB_IMAP_HOST`, `FDB_IMAP_USER` and `FDB_IMAP_PASS` for that mailbox. Test both directions with an address you control, and check the received sender details before releasing the pilot.
+
+After validating the pilot, a local schedule can run `auto --limit 0 --inbox --verify` daily and `auto --limit 5 --send --inbox --verify` weekly. Use the same `FDB_HOME` and run the jobs at distinct times so they share the request history without overlapping.
+
+### Proton Mail Plus with Bridge
+
+Create an additional sending address under **Identity and addresses** in Proton Mail. Use that address in `setup`. In Bridge, open **Mailbox Details** and copy the connection settings and username for the address. Use the password generated by Bridge when `send` or `inbox` prompts you. Bridge needs to be running and signed in for scheduled runs. [Proton Mail Bridge setup](https://proton.me/support/protonmail-bridge-install)
+
+In Bridge settings, export the TLS certificate to a local folder outside this repo. Use the exported public certificate for both connections. Use the exact host, ports and connection mode shown in Bridge. This PowerShell example uses the default local ports and STARTTLS for both connections.
+
+```powershell
+$env:FDB_SMTP_HOST = '127.0.0.1'
+$env:FDB_SMTP_PORT = '1025'
+$env:FDB_SMTP_SSL = '0'
+$env:FDB_IMAP_HOST = '127.0.0.1'
+$env:FDB_IMAP_PORT = '1143'
+$env:FDB_IMAP_TLS = 'starttls'
+$env:FDB_SMTP_CA_FILE = Join-Path $env:LOCALAPPDATA 'Bridge TLS/cert.pem'
+$env:FDB_IMAP_CA_FILE = $env:FDB_SMTP_CA_FILE
+```
+
+Adjust the certificate path to match the export folder. If Bridge uses SSL mode, set `FDB_SMTP_SSL` to `1` and `FDB_IMAP_TLS` to `ssl`. Set `FDB_SMTP_USER` to the username shown in Bridge when it differs from the pilot address. Automatic inbox decisions still depend on a trusted authentication service identifier. Until you can verify that identifier for your mailbox, leave it unset and review replies manually. [Bridge connection mode and certificate export](https://proton.me/support/comprehensive-guide-to-bridge-settings)
 
 ## When a broker says "use our form"
 

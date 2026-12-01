@@ -29,20 +29,25 @@ import email.utils
 import getpass
 import hashlib
 import html
+import http.client
 import imaplib
 import io
+import ipaddress
 import json
 import os
 import re
 import secrets
 import smtplib
+import socket
 import ssl
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from email.message import EmailMessage
+from html.parser import HTMLParser
 from pathlib import Path
 
 VERSION = '1.0.0'
@@ -170,7 +175,15 @@ def load():
     file = home() / 'state.json'
     if not file.exists():
         return {'profile': None, 'brokers': {}, 'requests': {}}
-    return json.loads(file.read_text(encoding='utf-8'))
+    state = json.loads(file.read_text(encoding='utf-8'))
+    # Older files used a reminder timestamp even while the reminder form was pending.
+    for request in state['requests'].values():
+        if form_waiting(request) and request.get('reminded') and 'form_reminder' not in request:
+            request['form_reminder'] = True
+            request.pop('reminded')
+    if 'mail' in state:
+        state['mail'] = [item for item in state['mail'] if followup_waiting(state, item)]
+    return state
 
 
 def save(state):
@@ -476,7 +489,7 @@ def take(state, found):
         broker = found.get(request['broker'])
         if broker and not broker['email'] and form_url(broker) and request['state'] == 'draft' and request.get('via') != 'form':
             request.pop('draft', None)
-            request.update(via='form', subject=LAW_NAME[request['law']] + ' [' + request['ref'] + ']', body=form_text(need_profile(state), request['law'], request['ref']))
+            request.update(via='form', form_reminder=False, subject=LAW_NAME[request['law']] + ' [' + request['ref'] + ']', body=form_text(need_profile(state), request['law'], request['ref']))
             log(request, 'The list now gives only their form: written as a form sheet.')
     return {'in_registry': len(found), 'new': added, 'with_email': sum(1 for b in found.values() if b['email'])}
 
@@ -523,6 +536,57 @@ def add_broker(state, name, email, website=''):
     key = 'me-' + secrets.token_hex(4)
     state['brokers'][key] = {'name': name, 'email': email, 'website': str(website).strip(), 'rights_url': '', 'source': 'added by you'}
     return key
+
+
+PILOT_LIMIT = 5
+
+
+def pilot_destination(broker, channel):
+    return form_url(broker) if channel == 'form' else broker.get('email', '').lower()
+
+
+def pilot_allows(state, key, channel=None):
+    if 'pilot' not in state:
+        return True
+    approved = state['pilot'].get(key)
+    if approved is None or key in state.get('skip', []):
+        return False
+    broker = state['brokers'].get(key)
+    if not broker or (state.get('profile') and state['profile']['place'] not in broker.get('only', PLACES)):
+        return False
+    if channel is None:
+        return True
+    destination = pilot_destination(broker, channel)
+    return bool(destination) and destination == approved[channel]
+
+
+def configure_pilot(state, keys):
+    keys = list(dict.fromkeys(keys))
+    if len(keys) > PILOT_LIMIT:
+        raise Oops('Select at most ' + str(PILOT_LIMIT) + ' brokers for the pilot.')
+    selected = {}
+    profile = state.get('profile')
+    for key in keys:
+        broker = state['brokers'].get(key)
+        if not broker or key.startswith('app-') or broker.get('same_as'):
+            raise Oops('Choose a broker ID from "find": ' + key)
+        if key in state.get('skip', []) or (profile and profile['place'] not in broker.get('only', PLACES)):
+            raise Oops('This broker is skipped or unavailable for your location: ' + key)
+        contact = {channel: pilot_destination(broker, channel) for channel in ('email', 'form')}
+        if not any(contact.values()):
+            raise Oops('The broker has no privacy contact to approve: ' + key)
+        selected[key] = contact
+    state['pilot'] = selected
+
+
+def pilot_report(state):
+    selected = state.get('pilot', {})
+    return {'active': 'pilot' in state, 'brokers': [
+        {'id': key, 'name': state['brokers'].get(key, {}).get('name', key), 'approved': contact,
+         'current': {channel: pilot_destination(state['brokers'].get(key, {}), channel) for channel in ('email', 'form')},
+         'requests': [{'ref': request['ref'], 'state': request['state']} for request in state['requests'].values() if request['broker'] == key]}
+        for key, contact in selected.items()],
+        'email_queue': [{key: item[key] for key in ('ref', 'to', 'subject', 'label')} for item in unsent(state)] if 'pilot' in state else []}
 
 
 # ---------------------------------------------------------------- the letters
@@ -612,6 +676,28 @@ def smtp_host(profile):
     return os.environ.get('FDB_SMTP_HOST') or FREE_MAIL.get(email_domain(profile['email']), '')
 
 
+def mail_port(protocol, default):
+    setting = 'FDB_' + protocol + '_PORT'
+    try:
+        port = int(os.environ.get(setting) or default)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        raise Oops(setting + ' must be a port number from 1 to 65535.')
+    return port
+
+
+def mail_tls_context(protocol):
+    setting = 'FDB_' + protocol + '_CA_FILE'
+    cafile = os.environ.get(setting) or None
+    try:
+        return ssl.create_default_context(cafile=cafile)
+    except (OSError, ValueError) as problem:
+        if cafile:
+            raise Oops('Could not load the certificate configured in ' + setting + ': ' + str(problem))
+        raise
+
+
 # The copy buttons. Browsers differ: the modern clipboard can be missing or refused, so there is an older method
 # behind it, and if both fail the button says so and the letter is right there to select by hand.
 COPY_SCRIPT = ('<script>document.addEventListener("click",function(e){var b=e.target,v=b.getAttribute&&b.getAttribute("data-copy");if(v===null||v===undefined)return;'
@@ -629,8 +715,20 @@ def gmail_link(to, subject, body):
 def unsent(state):
     """Every email waiting to go (first letters, then follow-ups), each to the address the broker list has now: a dead one is never used again."""
     items = [{'ref': r['ref'], 'label': 'request', 'subject': r['subject'], 'body': r['body']} for r in state['requests'].values() if r['state'] == 'draft' and r.get('via') != 'form']
-    broker = lambda item: state['brokers'][state['requests'][item['ref']]['broker']]
-    return [dict(item, to=broker(item)['email'], broker=broker(item)['name']) for item in items + [m for m in state.get('mail', []) if m['ref'] in state['requests']]]
+    items.extend(item for item in state.get('mail', []) if followup_waiting(state, item))
+    pending = []
+    for item in items:
+        key = state['requests'][item['ref']]['broker']
+        broker = state['brokers'][key]
+        if broker.get('email') and pilot_allows(state, key, 'email'):
+            pending.append(dict(item, to=broker['email'], broker=broker['name']))
+    return pending
+
+
+def followup_waiting(state, item):
+    request = state['requests'].get(item['ref'])
+    return (request is not None and request['state'] not in ('done', 'no_record', 'bounced', 'id_wall')
+            and (request['state'] != 'refused' or item['label'] != 'reminder'))
 
 
 def mail_label(label):
@@ -706,8 +804,8 @@ def smtp_send(profile, items, password=None, sent=lambda item, bounced=False: No
     if not smtp_host(profile):
         raise Oops('This tool does not know the sending server for ' + (email_domain(profile['email']) or 'your address') + '. Your provider\'s help pages list it (search its name and "SMTP server"). '
                    'Type it when "send" asks, or set FDB_SMTP_HOST to it. No server or app password? Use the send page instead; it needs nothing.')
-    host, port = smtp_host(profile), int(os.environ.get('FDB_SMTP_PORT') or 587)
-    context, implicit = ssl.create_default_context(), port == 465 or os.environ.get('FDB_SMTP_SSL') == '1'  # 465 is encrypted from the first byte (SMTPS); 587 upgrades with STARTTLS
+    host, port = smtp_host(profile), mail_port('SMTP', 587)
+    context, implicit = mail_tls_context('SMTP'), port == 465 or os.environ.get('FDB_SMTP_SSL') == '1'  # 465 is encrypted from the first byte (SMTPS); 587 upgrades with STARTTLS
     with (smtplib.SMTP_SSL(host, port, local_hostname='localhost', timeout=60, context=context) if implicit
           else smtplib.SMTP(host, port, local_hostname='localhost', timeout=60)) as server:  # your computer's name is never given; outlook.com also refuses some names
         if not implicit:
@@ -720,6 +818,7 @@ def smtp_send(profile, items, password=None, sent=lambda item, bounced=False: No
             # A mail app adds these to a draft; sent from here they are ours to add. Without them mail is spam or refused.
             # The Message-ID uses the sender's own domain, so the computer's name is never given.
             message['Date'], message['Message-ID'] = email.utils.formatdate(), email.utils.make_msgid(domain=profile['email'].rsplit('@', 1)[-1])
+            item['message_id'] = str(message['Message-ID'])
             try:
                 server.send_message(message)
                 sent(item)
@@ -738,6 +837,16 @@ def log(request, text):
     request.setdefault('log', []).append(day(now()) + '  ' + text)
 
 
+def utc_date(stamp):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(stamp)) if stamp else None
+
+
+def add_evidence(request, stamp, **fields):
+    history = request.setdefault('evidence', [])
+    history.append({'at': utc_date(stamp), **fields})
+    return len(history)
+
+
 def apps(state, text=''):
     """Social media, shops and big tech. Nothing is ever written to one of these unless you name it: letters --match NAME.
     That letter leaves your account alone. With --everything it asks for all of it, account included; download your data first."""
@@ -749,7 +858,7 @@ def apps(state, text=''):
 def find_brokers(state, text='', limit=50):
     """Look through the list by name, so you can see who is on it before you write to anyone."""
     asked, skipped, want = {r['broker'] for r in state['requests'].values()}, set(state.get('skip', [])), str(text).strip().lower()
-    found = [{'name': b['name'], 'email': b.get('email', ''), 'website': b.get('website', ''), 'from': b.get('source', ''),
+    found = [{'id': key, 'name': b['name'], 'email': b.get('email', ''), 'website': b.get('website', ''), 'from': b.get('source', ''),
               'status': 'skipped by you' if key in skipped else 'already asked' if key in asked else 'not asked yet'}
              for key, b in sorted(state['brokers'].items(), key=lambda item: item[1]['name'].lower()) if want in b['name'].lower()]
     return {'matching': len(found), 'brokers': found[:limit]}
@@ -776,12 +885,14 @@ def prepare(state, limit=20, match='', forms=False, everything=False):
     brokers whose name contains that text. With `forms`, it is the brokers with no email address instead."""
     profile, law = need_profile(state), law_of(state)
     # A broker that said "done" or "nothing here" is asked again after AGAIN_DAYS: they buy the same data again. No law sets the number.
-    asked = {r['broker'] for r in state['requests'].values() if forms or r['state'] not in ('done', 'no_record') or r['sent_at'] > now() - AGAIN_DAYS * DAY}
+    asked = {r['broker'] for r in state['requests'].values() if forms or 'pilot' in state or r['state'] not in ('done', 'no_record') or r['sent_at'] > now() - AGAIN_DAYS * DAY}
     asked |= {state['brokers'][key].get('same_as') for key in asked if key in state['brokers']} - {None}  # a letter to one copy of a company asks the company
     skipped, want, made = set(state.get('skip', [])), str(match or '').strip().lower(), []
     for key, broker in sorted(state['brokers'].items(), key=lambda item: item[1]['name'].lower()):
         if len(made) >= limit:
             break
+        if not pilot_allows(state, key, 'form' if forms else 'email'):
+            continue
         if key in asked or key in skipped or want not in broker['name'].lower() or key.startswith('app-') and not want or profile['place'] not in broker.get('only', PLACES) or (broker.get('email') or not form_url(broker) if forms else not broker.get('email')):
             continue
         ref = new_ref()
@@ -815,6 +926,11 @@ def form_waiting(request):
     return request['state'] == 'form' or request['state'] == 'draft' and request.get('via') == 'form'
 
 
+def available_forms(state):
+    return [request for request in state['requests'].values()
+            if form_waiting(request) and pilot_allows(state, request['broker'], 'form')]
+
+
 def prepare_forms(state, limit=10, match=''):
     """For brokers with no email address: the form you fill in yourself, with everything ready to paste.
     You are the person, so you press submit and you do any CAPTCHA. Nothing is bypassed and nothing is submitted for you."""
@@ -823,11 +939,9 @@ def prepare_forms(state, limit=10, match=''):
 
 def write_forms_page(state):
     profile, cards, e = need_profile(state), [], html.escape
-    for request in state['requests'].values():
-        if not form_waiting(request):
-            continue
+    for request in available_forms(state):
         broker = state['brokers'][request['broker']]
-        kind = ' <small>reminder</small>' if request.get('reminded') else ''
+        kind = ' <small>reminder</small>' if request.get('form_reminder') else ''
         cards.append('<section><h2>' + e(broker['name']) + ' <small>' + e(request['ref']) + '</small>' + kind + '</h2>'
                      '<p><a class="go" href="' + e(form_url(broker)) + '" target="_blank" rel="noopener noreferrer">Open their form</a></p>'
                      '<p>Paste as needed: <button data-copy="' + e(profile['name']) + '">Copy name</button> <button data-copy="' + e(profile['email']) + '">Copy email</button> '
@@ -846,12 +960,22 @@ def queue(state, profile, broker, ref, label, subject, body):
     return write_draft(profile, broker['email'], subject, body, ref, label)
 
 
-def clear_mail(state, match):
+def clear_mail(state, match, source='manual'):
     done, kept = [], []
     for item in state.get('mail', []):
-        if match(item):
-            if item['ref'] in state['requests']:
-                log(state['requests'][item['ref']], mail_label(item['label']).capitalize() + ' sent.')
+        if not followup_waiting(state, item):
+            continue
+        request = state['requests'][item['ref']]
+        if match(item) and pilot_allows(state, request['broker'], 'email'):
+            stamp = now()
+            if item['label'] == 'reminder':
+                request['reminded'] = stamp
+            elif item['label'] == 'final-notice':
+                request['notice_due'] = stamp + NOTICE_DAYS * DAY
+            if source == 'manual':
+                add_evidence(request, stamp, event='sent', source='manual', kind=item['label'],
+                             to=state['brokers'][request['broker']].get('email', ''), subject=item['subject'])
+            log(request, mail_label(item['label']).capitalize() + ' sent.')
             done.append(item['ref'] + ' (' + item['label'] + ')')
         else:
             kept.append(item)
@@ -859,40 +983,62 @@ def clear_mail(state, match):
     return done
 
 
+def mark_request_sent(state, request, source='manual'):
+    if not request or request['state'] not in ('draft', 'form'):
+        return False
+    reminder, stamp = request.pop('form_reminder', False), now()
+    via_form = form_waiting(request)
+    words = ('Reminder form' if reminder else 'Form') + ' submitted' if via_form else 'Sent'
+    days = SILENCE_DAYS if reminder else DEADLINE_DAYS[request['law']]
+    request.update(state='sent', sent_at=request['sent_at'] or stamp, due_at=stamp + days * DAY)
+    if reminder:
+        request['reminded'] = stamp
+    if source == 'manual':
+        broker = state['brokers'][request['broker']]
+        add_evidence(request, stamp, event='sent', source='form' if via_form else source, kind='reminder' if reminder else 'request',
+                     to=form_url(broker) if via_form else broker.get('email', ''), subject='' if via_form else request['subject'])
+    log(request, words + '. They have until ' + day(request['due_at']) + '.')
+    return True
+
+
 def mark_sent(state, refs):
     done = []
     for ref in refs:
         request = state['requests'].get(ref)
-        if request and request['state'] in ('draft', 'form'):
-            reminder = bool(request.get('reminded'))
-            words = ('Reminder form' if reminder else 'Form') + ' submitted' if form_waiting(request) else 'Sent'
-            days = SILENCE_DAYS if reminder else DEADLINE_DAYS[request['law']]
-            request.update(state='sent', sent_at=request['sent_at'] or now(), due_at=now() + days * DAY, **({'reminded': now()} if reminder else {}))
-            log(request, words + '. They have until ' + day(request['due_at']) + '.')
+        if request and pilot_allows(state, request['broker'], 'form' if form_waiting(request) else 'email') and mark_request_sent(state, request):
             done.append(ref)
     return done + clear_mail(state, lambda item: item['ref'] in refs)
 
 
 def send_all(state, limit=20, password=None):
-    """Send what is waiting: follow-ups first, then first letters, up to the limit. Each one is recorded the moment
-    the mail server accepts it and the record is saved, so stopping half way never sends anything twice.
+    """Send what is waiting: follow-ups first, then first letters, up to the total limit.
+    Save each message as soon as the mail server accepts it.
     An address the server refuses is a bounce, as if they had written back, and never holds up the rest."""
     profile = need_profile(state)
     items, done = unsent(state), []
-    items = [i for i in items if i['label'] != 'request'] + [i for i in items if i['label'] == 'request'][:limit]
+    items = sorted(items, key=lambda item: item['label'] == 'request')[:max(0, limit)]
+    if not items:
+        return done
 
     def accepted(item, bounced=False):
         request = state['requests'][item['ref']]
+        add_evidence(request, now(), event='delivery_failed' if bounced else 'sent', source='smtp',
+                     kind=item['label'], to=item['to'], subject=item['subject'], message_id=item.get('message_id', ''))
         if bounced:  # as a bounce reply: their form if they have one, otherwise the address is dead
             state['mail'] = [m for m in state.get('mail', []) if m['ref'] != item['ref']]
-            request.update(state='form', via='form', body=form_text(profile, request['law'], item['ref'])) if form_url(state['brokers'][request['broker']]) else request.update(state='bounced')
+            if form_url(state['brokers'][request['broker']]):
+                reminder = item['label'] == 'reminder'
+                body = item['body'] if reminder else form_text(profile, request['law'], item['ref'])
+                request.update(state='form', via='form', body=body, form_reminder=reminder)
+            else:
+                request['state'] = 'bounced'
             log(request, 'Bounced: ' + item['to'] + ' does not exist.')
             done.append(item['ref'] + ' (bounced: ' + item['to'] + ' does not exist)')
         elif item['label'] == 'request':
-            mark_sent(state, [item['ref']])
+            mark_request_sent(state, request, source='smtp')
             done.append(item['ref'])
         else:
-            done.extend(clear_mail(state, lambda m: m['ref'] == item['ref'] and m['label'] == item['label']))
+            done.extend(clear_mail(state, lambda m: m['ref'] == item['ref'] and m['label'] == item['label'], source='smtp'))
         save(state)
 
     try:
@@ -907,7 +1053,7 @@ def send_all(state, limit=20, password=None):
 # What a broker's reply usually means. Checked in this order; the first match wins.
 REPLY_RULES = [
     ('bounced', r'\b(?:undeliverable|delivery (?:status notification|has failed|failed|incomplete)|could ?n[o\']t be delivered|address (?:not found|couldn\'?t be found)|mailbox (?:unavailable|not found|is full)|user unknown|no such (?:user|recipient|address)|recipient address rejected|mailer-daemon)\b'),
-    ('done', r'\b(?:has|have) been (?:deleted|removed|erased|suppressed|opted out|processed|completed)\b|\b(?:we have|we\'ve) (?:deleted|removed|erased|suppressed|completed|processed|opted you out)\b|\bsuccessfully (?:deleted|removed|opted|processed)\b|\brequest (?:is|has been) complete'),
+    ('done', r'\b(?:has|have) been (?:deleted|removed|erased)\b|\b(?:we have|we\'ve) (?:deleted|removed|erased)\b|\bsuccessfully (?:deleted|removed|erased)\b'),
     ('click_link', r'\b(?:click|follow|open|use) (?:on )?(?:the|this) (?:link|button)\b|\bverification (?:link|code)\b|\b(?:verify|confirm) your e-?mail\b'),
     ('wants_id', r'\b(?:government[- ]issued|photo id|driver\'?s licen[cs]e|passport|identity document|proof of identity|copy of (?:your )?id|notari[sz]ed|power of attorney)\b'),
     ('wants_details', r'\b(?:additional|more|further) (?:information|details|identifiers)\b|\b(?:insufficient|not (?:have )?(?:sufficient|enough)|(?:do|does) not have (?:sufficient|enough)) information\b|\bplease (?:provide|reply with|send)\b[^.!?]{0,80}\b(?:date of birth|address|phone|full name)\b'),
@@ -970,14 +1116,22 @@ def share(state):  # what you taught it, with nothing about you in it; post it a
 
 
 def classify(text, learned=()):
+    return classify_excerpt(text, learned)[0]
+
+
+def classify_excerpt(text, learned=()):
     flat = re.sub(NOT_NEEDED, ' ', ' '.join(str(text).lower().split()))
     for kind, phrase in list(learned) + LEARNED:
         if kind in MEANING and phrase in flat:
-            return kind
+            start = max(0, flat.index(phrase) - 80)
+            return kind, flat[start:start + 420].strip()
     for kind, pattern in REPLY_RULES:
-        if re.search(pattern, re.sub(SET_ASIDE[kind], ' ', flat) if kind in SET_ASIDE else flat):
-            return kind
-    return 'unclear'
+        candidate = re.sub(SET_ASIDE[kind], ' ', flat) if kind in SET_ASIDE else flat
+        match = re.search(pattern, candidate)
+        if match:
+            start = max(0, match.start() - 80)
+            return kind, candidate[start:start + 420].strip()
+    return 'unclear', flat[:420].strip()
 
 
 def find_ref(state, text):
@@ -1015,24 +1169,44 @@ def without_our_words(text, letters):
     return reply
 
 
-def read_reply(state, ref, text):
+PARTIAL_DELETION = re.compile(
+    r"\b(?:partially (?:completed|processed|fulfilled)|(?:some|a portion of) (?:of )?(?:your |the )?(?:personal )?(?:data|records|information) "
+    r"(?:was |were |has been |have been )?(?:deleted|erased|removed|retained)|"
+    r"(?:cannot|could not|couldn't|were unable to) (?:delete|erase|remove) (?:all|some|certain|the remaining)\b)"
+)
+
+
+def read_reply(state, ref, text, *, metadata=None, hold=None):
     """Record a broker's reply and say what to do. Returns the answer to send, if there is one."""
     profile = need_profile(state)
-    if not str(text).strip():
+    if not str(text).strip() and metadata is None:
         raise Oops('That reply is empty. Paste what the broker wrote.')
     ref = str(ref or '').strip() or find_ref(state, text)
     if not ref:
         raise Oops('I cannot tell which request this reply is about. Give the reference: it is in the subject line and looks like req-1a2b3c4d.')
-    request = state['requests'].get(ref)
-    if not request:
-        raise Oops('No request with reference ' + ref + '.')
-    if request['state'] == 'draft':
+    request = request_details(state, ref)
+    if request['state'] == 'draft' and metadata is None:
         raise Oops('That letter has not been sent yet.')
-    broker, kind = state['brokers'][request['broker']], classify(without_our_words(text, our_letters(state, request)), state.get('learned', ()))
+    broker = state['brokers'][request['broker']]
+    cleaned = without_our_words(text, our_letters(state, request))
+    kind, excerpt = classify_excerpt(cleaned, state.get('learned', ()))
+    partial = PARTIAL_DELETION.search(cleaned) if kind in ('done', 'no_record', 'unclear') else None
+    if partial:
+        kind = 'partial'
+        start = max(0, partial.start() - 80)
+        excerpt = cleaned[start:start + 420].strip()
+    fields = {'source': 'manual'} if metadata is None else metadata
+    reason = hold[0] if hold else 'resend_pending' if request['state'] == 'draft' else kind if kind in ('unclear', 'partial') else ''
+    number = add_evidence(request, now(), event='reply', kind=kind, excerpt=excerpt, **fields,
+                          **({'review': 'pending', 'reason': reason} if reason else {}))
+    if reason:
+        meaning = hold[1] if hold else 'This reply needs review before changing the request.'
+        if reason == 'unclear':
+            meaning = MEANING[kind] + ' If you recognise the wording, use "teach" and review the reply again.'
+        return {'ref': ref, 'broker': broker['name'], 'kind': reason, 'reads_as': kind, 'meaning': meaning,
+                'answer': None, 'review': number}
     result = {'ref': ref, 'broker': broker['name'], 'kind': kind, 'meaning': MEANING[kind], 'answer': None}
     log(request, 'Reply: ' + kind + '.')
-    if kind == 'unclear':
-        result['meaning'] += ' Then teach me, so I read the next one myself: teach KIND "a few words from it". KIND is one of: ' + ', '.join(k for k in MEANING if k != 'unclear') + '.'
     broker_domain = email_domain(broker.get('email'))
     moved = next((a for a in re.findall(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+', str(text).lower()) if kind == 'moved' and a != broker.get('email', '').lower() and broker_domain and email_domain(a) == broker_domain), '')
     if moved:  # only an address on the broker's own domain is believed; anything else could be anyone
@@ -1041,11 +1215,14 @@ def read_reply(state, ref, text):
         result['meaning'] += ' The letter now goes to ' + moved + '. It is on your send page.'
     elif kind in ('use_form', 'bounced') and form_url(broker):
         # You are right here, so filling their form beats arguing about it by email.
-        request.update(state='form', via='form', body=form_text(profile, request['law'], ref))
+        if not request.get('form_reminder'):
+            request.update(state='form', via='form', body=form_text(profile, request['law'], ref), form_reminder=False)
         result['form'] = form_url(broker)
         result['meaning'] += ' It is on your forms page now: run "forms".'
     elif kind in ('done', 'no_record', 'bounced'):
         request['state'] = kind
+        request.pop('form_reminder', None)
+        state['mail'] = [item for item in state.get('mail', []) if item['ref'] != ref]
     elif kind == 'received':
         request['state'] = 'acknowledged' if request['state'] == 'sent' else request['state']
     elif kind in ANSWERS:
@@ -1053,13 +1230,12 @@ def read_reply(state, ref, text):
             # They said it twice. One final notice, then the regulator.
             request['state'] = 'refused'
             if 'final_notice' in request['answers']:
-                result['meaning'] += ' You already sent the final notice. See "chase" for where to complain.'
+                result['meaning'] += ' The final notice is already drafted or sent. See "chase" for where to complain once its deadline passes.'
             elif REGULATOR[request['law']][0]:
                 subject, body = final_notice(profile, broker, request['law'], request)
                 request['answers'].append('final_notice')
-                request['notice_due'] = now() + NOTICE_DAYS * DAY
                 result['answer'] = {'to': broker['email'], 'subject': subject, 'body': body, 'draft': queue(state, profile, broker, ref, 'final-notice', subject, body), 'kind': 'final_notice'}
-                log(request, 'Final notice written. They have ' + str(NOTICE_DAYS) + ' days.')
+                log(request, 'Final notice written. The deadline starts when it is sent.')
             else:
                 result['meaning'] += ' No law backs this request, so it ends here.'
         else:
@@ -1078,6 +1254,24 @@ def imap_host(profile):  # the reading server is the sending server's twin: smtp
     return host
 
 
+def imap_password():
+    return os.environ.get('FDB_IMAP_PASS') or os.environ.get('FDB_SMTP_PASS')
+
+
+@contextmanager
+def open_imap(host, ssl_context):
+    mode = (os.environ.get('FDB_IMAP_TLS') or 'ssl').strip().lower()
+    if mode == 'ssl':
+        with imaplib.IMAP4_SSL(host, mail_port('IMAP', 993), ssl_context=ssl_context) as box:
+            yield box
+    elif mode == 'starttls':
+        with imaplib.IMAP4(host, mail_port('IMAP', 143)) as box:
+            box.starttls(ssl_context=ssl_context)
+            yield box
+    else:
+        raise Oops('FDB_IMAP_TLS must be ssl or starttls.')
+
+
 def imap_day(stamp):
     """The day before a moment, as a mail server's search wants it, such as 28-Nov-2026, whatever language the computer
     speaks. A server searches by its own date for a message, in its own timezone (RFC 3501, 6.4.4), so a bounce that came
@@ -1091,27 +1285,67 @@ SHARED_MAIL = {'gmail.com', 'googlemail.com', 'yahoo.com', 'outlook.com', 'hotma
 CLOSED = ('done', 'no_record', 'refused', 'bounced')
 
 
-def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
+def authentication_clauses(header):
+    """Split Authentication-Results on semicolons outside comments and quoted values."""
+    clauses, depth = [''], 0
+    for token in re.split(r'("(?:\\.|[^"\\])*"|\\.|[();])', str(header)):
+        if token == '(':
+            if not depth:
+                clauses[-1] += ' '
+            depth += 1
+        elif token == ')':
+            depth -= 1
+            if depth < 0:
+                return []
+        elif not depth:
+            if token == ';':
+                clauses.append('')
+            else:
+                clauses[-1] += token
+    return [clause.strip().lower() for clause in clauses] if not depth else []
+
+
+def trusted_dmarc(message, sender, authserv_id):
+    """Use only the configured receiving service, which must strip forged copies at its boundary."""
+    domain, fields = email_domain(sender), message.get_all('From', [])
+    if not authserv_id or not domain or len(fields) != 1 or fields[0].defects:
+        return False
+    addresses = fields[0].addresses
+    if len(addresses) != 1 or addresses[0].addr_spec.lower() != sender:
+        return False
+    headers = [authentication_clauses(header) for header in message.get_all('Authentication-Results', [])]
+    trusted = [header for header in headers if header and header[0] in (authserv_id, authserv_id + ' 1')]
+    if len(trusted) != 1:
+        return False
+    results = [clause for clause in trusted[0][1:] if re.match(r'dmarc(?:/\d+)?\s*=', clause)]
+    if len(results) != 1:
+        return False
+    match = re.fullmatch(r'dmarc(?:/1)?\s*=\s*pass\s+header\.from\s*=\s*([\w.-]+|"[\w.-]+")', results[0])
+    return bool(match and match[1].strip('"') == domain)
+
+
+def inbox(state, password=None, connect=open_imap):
     """Read the brokers' replies straight from your own mailbox, the way a mail app does: this computer to your
     provider, nobody in between. It only looks, it changes nothing there, and it asks only for mail about your requests:
     mail whose subject carries one of your references, bounces, whose copy of your letter carries one, and mail from the
     domain of a broker with an open request, when no other open request shares that domain, since many brokers write
     back without the reference; all of it from the day the letter went out. It asks the server once for the list and
-    once for the senders and subjects, and downloads only the messages it reads. A reply is acted on only when it comes from the broker's
-    own mail domain and names the request, or is a bounce that names the address the letter goes to now and says the
-    letter failed. Mail from the broker's domain that does not name the request, such as a receipt from a company you
-    are also a customer of, is listed for you to read and changes nothing."""
+    once for the senders and subjects, and downloads only the messages it reads. An automated action requires a reply
+    linked to the request and a DMARC pass reported by the configured receiving service. A delivery failure must also
+    quote an outgoing Message-ID. Messages that need manual review are recorded with an excerpt."""
     profile, out, seen = need_profile(state), [], set(state.get('read', []))
     host, mine = imap_host(profile), {address.lower() for address in own_emails(profile)}
-    sent = {ref: r for ref, r in state['requests'].items() if r['sent_at'] and r['state'] != 'draft'}
+    authserv_id = os.environ.get('FDB_IMAP_AUTHSERV_ID', '').strip().lower()
+    sent = {ref: r for ref, r in state['requests'].items() if r['sent_at'] and r['state'] != 'draft' and pilot_allows(state, r['broker'])}
     domains = {}
     for ref, request in sent.items():
         domain = state['brokers'][request['broker']].get('email', '').split('@')[-1]
         if domain and request['state'] not in CLOSED and domain not in SHARED_MAIL | {a.split('@')[-1] for a in mine}:
             domains.setdefault(domain, []).append(ref)
     try:
-        with connect(host, ssl_context=ssl.create_default_context()) as box:
-            box.login(os.environ.get('FDB_SMTP_USER') or profile['email'], password or os.environ.get('FDB_SMTP_PASS') or '')
+        with connect(host, ssl_context=mail_tls_context('IMAP')) as box:
+            box.login(os.environ.get('FDB_IMAP_USER') or os.environ.get('FDB_SMTP_USER') or profile['email'],
+                      password or imap_password() or '')
             box.select('INBOX', readonly=True)
             # One search for everything since the first letter went out, and three header lines of each; the matching is
             # done here. Two requests to the server however many letters are out, and a message read before is not
@@ -1130,11 +1364,15 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
                     # Most precise first: a reference in the subject, then a bounce, whose copy of the letter carries one,
                     # then the domain of a broker with an open request that no other open request shares, since many
                     # brokers write back without the reference, from the day before its letter went out.
-                    ref = next((r for r in re.findall(r'req-[0-9a-f]{8}', str(head['Subject']).lower()) if r in sent), None)
+                    named = re.findall(r'req-[0-9a-f]{8}', str(head['Subject']).lower())
+                    ref = next((r for r in named if r in sent), None)
+                    if not ref and any(r in state['requests'] for r in named):
+                        continue
                     refs = [r for r in domains.get(sender.split('@')[-1], []) if not arrived or time.mktime(arrived) >= sent[r]['sent_at'] - DAY]
                     if ref or sender.split('@')[0] in ('mailer-daemon', 'postmaster') or len(refs) == 1:
-                        wanted.append((ref, number, 'subject') if ref else (None, number, 'bounce') if not refs else (refs[0], number, 'domain'))
-            for ref, number, how in wanted:
+                        matched, how = (ref, 'subject') if ref else (refs[0], 'domain') if refs else (None, 'bounce')
+                        wanted.append((matched, number, how, arrived))
+            for ref, number, how, arrived in wanted:
                 raw = next((item[1] for item in box.fetch(number, '(BODY.PEEK[])')[1] if isinstance(item, tuple)), None)
                 if raw is None:  # a server may send no body: try again next time
                     continue
@@ -1158,19 +1396,34 @@ def inbox(state, password=None, connect=imaplib.IMAP4_SSL):
                 if bounce and (broker.get('email') or '\0').lower() not in full:
                     continue
                 text = str(message['Subject'] or '') + '\n' + (html.unescape(re.sub(r'<[^>]+>', ' ', body)) if part and part.get_content_subtype() == 'html' else body)
+                authenticated = trusted_dmarc(message, sender, authserv_id)
+                metadata = {'source': 'imap', 'from': sender, 'subject': str(message['Subject'] or '')[:420], 'message_id': ident,
+                            'authentication': 'dmarc_pass' if authenticated else 'unverified'}
+                if arrived:
+                    metadata['received_at'] = utc_date(time.mktime(arrived))
                 actions = re.findall(r'^action:\s*([a-z]+)', full, re.M)
                 if bounce and actions and 'failed' not in actions:
+                    add_evidence(sent[ref], now(), event='reply', kind='delayed', excerpt=' '.join(body.split())[:420], **metadata)
                     out.append({'ref': ref, 'broker': broker['name'], 'kind': 'delayed', 'answer': None, 'meaning': 'Your mail server has not delivered the letter yet and is still trying. Nothing changed; if it gives up, that bounce will be read.'})
-                elif how == 'domain' and not bounce and ref not in full:
-                    out.append({'ref': ref, 'broker': broker['name'], 'kind': 'unconfirmed', 'reads_as': classify(text), 'subject': str(message['Subject']), 'answer': None,
-                                'meaning': 'Mail came from ' + sender + ', the broker\'s own domain, but it does not name your request, so I changed nothing: it could be about something else, such as an account you hold with them. Read it yourself; if it answers your request, paste it with "reply".'})
-                elif bounce or email_domain(sender) and email_domain(sender) == email_domain(broker.get('email')):
-                    out.append(read_reply(state, ref, text))
-                else:
-                    out.append({'ref': ref, 'broker': broker['name'], 'kind': 'stranger', 'answer': None, 'meaning': 'A reply came from ' + (sender or 'an unknown address') + ', which is not the broker\'s own address, so I changed nothing. Read it yourself; if it is theirs, paste it with "reply".'})
+                    continue
+                hold = None
+                sender_domain = email_domain(sender)
+                if bounce:
+                    linked = any(e['event'] == 'sent' and e.get('to', '').lower() == broker['email'].lower()
+                                 and e.get('message_id') and e['message_id'].lower() in full for e in sent[ref].get('evidence', []))
+                    if not authenticated or not linked:
+                        hold = ('unconfirmed_delivery', 'Check this delivery failure against the message you sent.')
+                elif how == 'domain' and ref not in full:
+                    hold = ('unconfirmed', 'Mail from ' + sender + ' does not name the request. Check whether it belongs to this request.')
+                elif not sender_domain or sender_domain != email_domain(broker.get('email')) or (sender_domain in SHARED_MAIL and sender != broker['email'].lower()):
+                    hold = ('stranger', 'Check whether the reply from ' + (sender or 'an unknown address') + ' belongs to this request.')
+                elif not authenticated:
+                    hold = ('unauthenticated', 'The mailbox did not supply a trusted DMARC pass for this reply. Verify the sender before using it.')
+                out.append(read_reply(state, ref, text, metadata=metadata, hold=hold))
     except imaplib.IMAP4.error as problem:
         raise Oops('Your mailbox said no (' + str(problem)[:120] + '). It wants an app password, and mail-app access (IMAP) switched on in your email settings.')
-    state['read'] = sorted(seen)
+    finally:
+        state['read'] = sorted(seen)
     return out
 
 
@@ -1191,12 +1444,13 @@ def form_demands_id(state, ref):
     log(request, 'Their form demands an identity document.')
     if request['sent_at'] and broker.get('email'):
         # They already have the request by email and sent you to the form: answer the demand as any ID demand.
-        return read_reply(state, request['ref'], 'Your form requires a government-issued photo ID.')
+        return read_reply(state, request['ref'], 'Your form requires a government-issued photo ID.', metadata={'source': 'form'})
     result = {'ref': request['ref'], 'broker': broker['name'], 'kind': 'wants_id', 'answer': None}
     if broker.get('email'):
         subject, body = first_letter(profile, broker, request['law'], request['ref'])
         body = body.replace('\n\nReference ' + request['ref'] + '.', '\n\n' + ID_WALL + '\n\nReference ' + request['ref'] + '.')
         request.pop('via', None)
+        request.pop('form_reminder', None)
         request.update(state='draft', subject=subject, body=body, draft=write_draft(profile, broker['email'], subject, body, request['ref'], 'request'))
         result['meaning'] = 'You did the right thing. Your request now goes to them by email instead, and says why. It is on your send page.'
         return result
@@ -1213,23 +1467,29 @@ SILENCE_DAYS, AGAIN_DAYS = 14, 180
 def chase(state):
     """Reminders for brokers that went quiet, and where to complain about the ones that refused twice or never answered."""
     profile, out = need_profile(state), {'reminders': [], 'complaints': []}
+    pending = {(item['ref'], item['label']) for item in state.get('mail', [])}
+    stamp = now()
     for request in state['requests'].values():
+        ref = request['ref']
+        if not pilot_allows(state, request['broker']):
+            continue
         broker, waiting = state['brokers'][request['broker']], request['state'] in ('sent', 'acknowledged', 'answered')
-        if waiting and request['due_at'] and request['due_at'] < now() and not request.get('reminded'):
+        reminder_pending = (ref, 'reminder') in pending
+        if waiting and request['due_at'] and request['due_at'] <= stamp and not request.get('reminded') and not reminder_pending:
             subject, body = reminder_letter(profile, broker, request['law'], request)
-            if broker.get('email'):
-                request['reminded'] = now()
+            if broker.get('email') and pilot_allows(state, request['broker'], 'email'):
                 log(request, 'Reminder written.')
                 out['reminders'].append({'ref': request['ref'], 'broker': broker['name'], 'to': broker['email'], 'subject': subject, 'body': body,
                                          'draft': queue(state, profile, broker, request['ref'], 'reminder', subject, body)})
-            elif form_url(broker):
-                request.update(state='form', via='form', body=body, reminded=now())
+            elif form_url(broker) and pilot_allows(state, request['broker'], 'form'):
+                request.update(state='form', via='form', body=body, form_reminder=True)
                 log(request, 'Reminder placed on your forms page.')
                 out['reminders'].append({'ref': request['ref'], 'broker': broker['name'], 'form': form_url(broker), 'body': body})
             continue
         regulator, how = REGULATOR[request['law']]
-        why = ('refused twice and ignored the final notice' if 'final_notice' in request['answers'] and request.get('notice_due', 0) < now() and request['state'] not in ('done', 'no_record') else
-               ('never answered' if request['state'] == 'sent' else 'did not carry it out') + ', even after a reminder' if waiting and request.get('reminded') and request['reminded'] + SILENCE_DAYS * DAY < now() else WALL_WHY if request['state'] == 'id_wall' else '')
+        notice_due = request.get('notice_due')
+        why = ('refused twice and ignored the final notice' if request['state'] == 'refused' and notice_due and notice_due <= stamp and (ref, 'final-notice') not in pending else
+               ('never answered' if request['state'] == 'sent' else 'did not carry it out') + ', even after a reminder' if waiting and not reminder_pending and request.get('reminded') and request['reminded'] + SILENCE_DAYS * DAY <= stamp else WALL_WHY if request['state'] == 'id_wall' else '')
         if why and regulator:
             out['complaints'].append({'ref': request['ref'], 'broker': broker['name'], 'why': why, 'regulator': regulator, 'how': how,
                                       'include': 'A screenshot of the form demanding the document, and the address of that page.' if why == WALL_WHY else
@@ -1237,38 +1497,278 @@ def chase(state):
     return out
 
 
-def routine(state, limit=20, send=False, read=False):
+def routine(state, limit=20, send=False, read=False, verify=False):
     """Everything that needs no decision from you, in one go: refresh the broker list, write the next letters,
     write reminders for brokers that are late, rebuild your pages, and send if you asked for that. Safe to run
     as often as you like and built to be put on a schedule; it never writes to the same broker twice."""
     need_profile(state)
     done = {'new_brokers': 0, 'letters_written': 0, 'forms_waiting': 0, 'reminders_written': 0, 'complaints_ready': 0, 'sent': [], 'notes': []}
-    try:
-        done['new_brokers'] = load_brokers(state)['new']
-    except Exception as problem:  # the list you already have is still good
-        done['notes'].append('The broker list was not refreshed: ' + (str(problem) or type(problem).__name__)[:120])
+    if 'pilot' not in state:
+        try:
+            done['new_brokers'] = load_brokers(state)['new']
+        except Exception as problem:  # the list you already have is still good
+            done['notes'].append('The broker list was not refreshed: ' + (str(problem) or type(problem).__name__)[:120])
     done['letters_written'] = len(prepare(state, limit))
     prepare_forms(state, limit)
     if read:
         try:
-            done['notes'].append(str(len(inbox(state))) + ' new replies read from your mailbox.')
+            replies = inbox(state)
+            done['notes'].append(str(len(replies)) + ' new replies read from your mailbox.')
+            waiting = sum('review' in reply for reply in replies)
+            if waiting:
+                done['notes'].append(str(waiting) + ' replies need review. Use "status" to find their requests.')
         except (Oops, OSError) as problem:
             done['notes'].append('Your mailbox was not read: ' + str(problem)[:200])
+    if verify:
+        done['listing_checks'] = verify_listings(state, scheduled=True)
     chased = chase(state)
-    done['forms_waiting'] = sum(1 for r in state['requests'].values() if form_waiting(r))
+    done['forms_waiting'] = len(available_forms(state))
     done['reminders_written'], done['complaints_ready'] = len(chased['reminders']), len(chased['complaints'])
     done['waiting_to_send'], done['send_page'], done['forms_page'] = len(unsent(state)), write_send_page(state), write_forms_page(state)
     if send:
         if not os.environ.get('FDB_SMTP_PASS'):
             done['notes'].append('Nothing was sent: set FDB_SMTP_PASS to your app password to send on a schedule, or open the send page.')
         else:
-            done['sent'] = send_all(state, max(limit, 20))  # letters already waiting go out whatever today's limit for new ones
+            done['sent'] = send_all(state, limit)
             done['waiting_to_send'] = len(unsent(state))
     return done
 
 
 STATE_WORDS = {'id_wall': 'their only form demands ID', 'form': 'they want their form filled in', 'draft': 'letter written, not sent', 'sent': 'sent, waiting', 'acknowledged': 'they said "received"', 'answered': 'you answered their excuse',
-               'refused': 'refused twice', 'bounced': 'their address is dead', 'done': 'they say deleted', 'no_record': 'they hold nothing'}
+               'refused': 'refused twice', 'bounced': 'their address is dead', 'done': 'they say deleted', 'no_record': 'they say they found no records'}
+
+
+def request_details(state, ref):
+    request = state['requests'].get(ref)
+    if not request:
+        raise Oops('No request with reference ' + ref + '.')
+    return request
+
+
+def request_history(state, ref):
+    request = request_details(state, ref)
+    return {'ref': ref, 'broker': state['brokers'][request['broker']]['name'], 'state': request['state'],
+            'meaning': STATE_WORDS[request['state']], 'sent_at': utc_date(request.get('sent_at')), 'due_at': utc_date(request.get('due_at')),
+            'listings': request.get('listings', []),
+            'evidence': [{'number': i, **event} for i, event in enumerate(request.get('evidence', []), 1)],
+            'log': request.get('log', [])}
+
+
+LISTING_PAGE_LIMIT = 1024 * 1024
+LISTING_RUN_LIMIT = 5
+LISTING_CHALLENGE = re.compile(
+    r'\b(?:verify (?:that )?you are human|prove you are human|checking your browser|'
+    r'(?:solve|complete) (?:the |a )?captcha|access denied|enable javascript and cookies to continue)\b'
+)
+
+
+def listing_url(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname or '', parts.port
+    except ValueError:
+        raise Oops('Use the exact public HTTPS address of the listing.')
+    if (parts.scheme != 'https' or port not in (None, 443) or parts.username is not None
+            or '#' in url or re.search(r'[^!-~]|\\', url)
+            or not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*', host)):
+        raise Oops('Use the exact public HTTPS address, with no login credentials or fragment.')
+    return urllib.parse.urlunsplit(('https', host, parts.path or '/', parts.query, ''))
+
+
+def listing_text(text):
+    return ' '.join(text.casefold().split())
+
+
+def register_listing(state, ref, url, markers, absent=''):
+    request = request_details(state, ref)
+    url = listing_url(url)
+    markers = sorted({listing_text(marker) for marker in markers})
+    absent = listing_text(absent)
+    if not markers or '' in markers or absent in markers:
+        raise Oops('Give distinctive text from the listing and, optionally, different text from its not-found page.')
+    listings = request.setdefault('listings', [])
+    for existing in listings:
+        if existing['url'] == url and existing['markers'] == markers and existing['absent'] == absent:
+            return existing
+    listing = {'id': secrets.token_hex(8), 'url': url, 'markers': markers, 'absent': absent}
+    request['listings'] = [existing for existing in listings if existing['url'] != url] + [listing]
+    return listing
+
+
+def remove_listing(state, ref, url):
+    request, url = request_details(state, ref), listing_url(url)
+    listings = request.get('listings', [])
+    request['listings'] = [listing for listing in listings if listing['url'] != url]
+    return {'url': url, 'removed': len(request['listings']) < len(listings)}
+
+
+class PublicListingConnection(http.client.HTTPSConnection):
+    def connect(self):
+        # Connect to the checked address, keeping the hostname for TLS and the HTTP Host header.
+        addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        public = list(dict.fromkeys(address[0] for _, _, _, _, address in addresses
+                                   if ipaddress.ip_address(address[0]).is_global and not ipaddress.ip_address(address[0]).is_multicast))
+        if not public:
+            raise OSError('The listing host has no public address.')
+        context = ssl.create_default_context()
+        for address in public[:3]:
+            try:
+                raw_socket = socket.create_connection((address, self.port), timeout=self.timeout)
+            except OSError:
+                continue
+            try:
+                self.sock = context.wrap_socket(raw_socket, server_hostname=self.host)
+            except OSError:
+                raw_socket.close()
+                raise
+            return
+        raise OSError('The public listing host could not be reached.')
+
+
+class ListingPage(HTMLParser):
+    VOID = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
+    SKIP = frozenset('head script style noscript template svg'.split())
+    BREAK = frozenset('article br div h1 h2 h3 h4 h5 h6 li main p section td'.split())
+
+    def __init__(self):
+        super().__init__()
+        self.skipped = []
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        hidden = ('hidden' in attrs or attrs.get('aria-hidden') == 'true'
+                  or re.search(r'(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', attrs.get('style') or '', re.I))
+        if tag not in self.VOID and (self.skipped or hidden or tag in self.SKIP):
+            self.skipped.append(tag)
+        elif tag in self.BREAK and not self.skipped:
+            self.text.append(' ')
+
+    def handle_endtag(self, tag):
+        if tag in self.skipped:
+            while self.skipped.pop() != tag:
+                pass
+        elif tag in self.BREAK and not self.skipped:
+            self.text.append(' ')
+
+    def handle_data(self, data):
+        if not self.skipped:
+            self.text.append(data)
+
+
+def fetch_listing(url):
+    parts = urllib.parse.urlsplit(url)
+    connection = PublicListingConnection(parts.hostname, timeout=8)
+    response = None
+    try:
+        path = urllib.parse.urlunsplit(('', '', parts.path, parts.query, ''))
+        connection.request('GET', path, headers={'User-Agent': 'f-ck_data_brokers listing verification',
+                                                  'Accept': 'text/html, text/plain;q=0.9', 'Cache-Control': 'no-cache'})
+        response = connection.getresponse()
+        status = response.status
+        if response.headers.get('cf-mitigated', '').strip().lower() == 'challenge':
+            return status, '', 'The server returned a challenge page.'
+        if status not in (200, 404, 410):
+            return status, '', 'HTTP ' + str(status) + ' prevents direct verification at this address.'
+        media_type = response.headers.get_content_type()
+        encoding = response.headers.get('Content-Encoding', 'identity').strip().lower()
+        if media_type not in ('text/html', 'application/xhtml+xml', 'text/plain') or encoding != 'identity':
+            return status, '', 'The response format could not be inspected.'
+        body = response.read(LISTING_PAGE_LIMIT + 1)
+        if len(body) > LISTING_PAGE_LIMIT:
+            return status, '', 'The page exceeded the inspection size limit.'
+        try:
+            content = body.decode(response.headers.get_content_charset() or 'utf-8')
+        except (UnicodeError, LookupError):
+            return status, '', 'The response text could not be decoded.'
+    finally:
+        if response is not None:
+            response.close()
+        connection.close()
+    title = ''
+    if media_type == 'text/plain':
+        text = listing_text(content)
+    else:
+        page = ListingPage()
+        page.feed(content)
+        page.close()
+        text = listing_text(''.join(page.text))
+        title_match = re.search(r'<title\b[^>]*>(.*?)</title\s*>', content, re.I | re.S)
+        title = listing_text(html.unescape(title_match[1])) if title_match else ''
+    if LISTING_CHALLENGE.search(text) or LISTING_CHALLENGE.search(title) or title.startswith('just a moment'):
+        return status, '', 'The page asks for an access or CAPTCHA check.'
+    return status, text, ''
+
+
+def observe_listing(listing, seen_visible):
+    try:
+        status, text, reason = fetch_listing(listing['url'])
+    except (OSError, http.client.HTTPException):
+        return None, 'inconclusive', 'Could not retrieve the page over public HTTPS.'
+    if reason:
+        return status, 'inconclusive', reason
+    matches = [bool(re.search(r'(?<!\w)' + re.escape(marker) + r'(?!\w)', text)) for marker in listing['markers']]
+    absent_found = bool(listing['absent']) and listing['absent'] in text
+    if status == 200 and all(matches) and not absent_found:
+        return status, 'visible', 'All configured listing markers were found in the page text.'
+    if not any(matches) and (status in (404, 410) or absent_found):
+        if seen_visible:
+            return status, 'not_visible', 'The URL returned HTTP ' + str(status) + '.' if status in (404, 410) else 'The configured absence message was found.'
+        return status, 'inconclusive', 'The listing has no earlier visible observation for these markers.'
+    return status, 'inconclusive', 'The response did not establish whether the recorded listing was visible.'
+
+
+def verify_listings(state, ref=None, *, scheduled=False):
+    requests = [request_details(state, ref)] if ref else state['requests'].values()
+    if ref and not requests[0].get('listings'):
+        raise Oops('This request has no public listing. Add an exact URL with "listing".')
+    candidates = []
+    yesterday = utc_date(now() - DAY)
+    for request in requests:
+        if scheduled and not pilot_allows(state, request['broker']):
+            continue
+        checks, claim = {}, None
+        declared = request['state'] in ('done', 'no_record')
+        for number, event in enumerate(request.get('evidence', []), 1):
+            if event['event'] == 'listing_check':
+                checks.setdefault(event['listing_id'], []).append(event)
+            elif declared and event['event'] == 'reply' and event['kind'] == request['state'] and not event.get('review'):
+                claim = number
+        for listing in request.get('listings', []):
+            history = checks.get(listing['id'], [])
+            visible = any(event['result'] == 'visible' for event in history)
+            previous = history[-1] if history else None
+            if scheduled and previous:
+                new_claim = declared and (previous['request_state'] != request['state'] or previous.get('claim') != claim)
+                retry = previous['at'] <= yesterday and (previous['result'] == 'inconclusive'
+                                                          or declared and previous['result'] == 'visible')
+                if not (new_claim or retry):
+                    continue
+            candidates.append((previous['at'] if previous else '', request, listing, visible, claim))
+    if scheduled:
+        candidates = sorted(candidates, key=lambda candidate: candidate[0])[:LISTING_RUN_LIMIT]
+    observations = []
+    for _, request, listing, visible, claim in candidates:
+        status, result, detail = observe_listing(listing, visible)
+        number = add_evidence(request, now(), event='listing_check', listing_id=listing['id'], url=listing['url'],
+                              request_state=request['state'], claim=claim, http_status=status, result=result, detail=detail)
+        observations.append({'ref': request['ref'], 'number': number, **request['evidence'][-1]})
+    return observations
+
+
+def review_reply(state, ref, number, text=None):
+    request = request_details(state, ref)
+    evidence = request.get('evidence', [])
+    if not 1 <= number <= len(evidence) or evidence[number - 1].get('review') != 'pending':
+        raise Oops('No pending review with that number. Use "request ' + ref + '" to see the pending entries.')
+    event = evidence[number - 1]
+    if text is None:
+        event['review'] = 'dismissed'
+        log(request, 'Review dismissed for evidence entry ' + str(number) + '.')
+        return None
+    result = read_reply(state, ref, text)
+    event.update(review='reviewed', reviewed_as=len(evidence))
+    return result
 
 
 def status(state):
@@ -1276,8 +1776,11 @@ def status(state):
     for request in state['requests'].values():
         counts[request['state']] = counts.get(request['state'], 0) + 1
     brokers = state['brokers']
+    review = {ref: [i for i, event in enumerate(request.get('evidence', []), 1) if event.get('review') == 'pending']
+              for ref, request in state['requests'].items()}
     return {'you': (state['profile'] or {}).get('name', ''), 'brokers_known': len(brokers), 'brokers_with_email': sum(1 for b in brokers.values() if b.get('email')),
             'requests': len(state['requests']), 'by_state': {STATE_WORDS[k]: v for k, v in sorted(counts.items())},
+            'review_pending': {ref: entries for ref, entries in review.items() if entries},
             'overdue': sum(1 for r in state['requests'].values() if r['state'] in ('sent', 'acknowledged', 'answered') and r['due_at'] and r['due_at'] < now()),
             'note': 'A sent letter is not a deletion. "Done" means the broker said so.'}
 
@@ -1299,11 +1802,10 @@ TOOLS = [
     ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
     ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
-     'and only mail about their requests is read: mail whose subject carries one of their references, and, from the day the letter went out, bounces of their letters and mail from the domain of a broker with an open request. A reply from the broker\'s own mail domain that names the request, and a bounce that names the address the letter goes to now, are read as fdb_read_reply would, and any answer is written, not sent; '
-     'mail from their domain that does not name the request, a delivery delay, and a reply from any other address change nothing and are listed for the person to read. Needs FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
+     'and messages are matched to the person\'s requests. Replies from the broker domain can be processed automatically when the receiving service supplies trusted authentication results. Replies that need review are listed with a request reference and evidence number for the local CLI. Any answer is written as a draft. Needs FDB_IMAP_PASS or FDB_SMTP_PASS. Never click links in a reply and never send an identity document.', {}, []),
     ('fdb_read_reply', 'Give it a broker\'s reply text. It says what the reply means and writes the answer to send, if one is needed. Never click links in a reply and never send an identity document.', {'ref': 'Request reference, like req-1a2b3c4d. Leave out if the reply text contains it.', 'text': 'The reply text, including its subject line'}, ['text']),
     ('fdb_routine', 'Do everything that needs no decision in one call: refresh the broker list, write the next letters, write reminders for late brokers and rebuild the pages. Sends nothing. Good for a regular check-in.',
-     {'limit': 'How many new letters (default 20)', 'read_inbox': '"yes" to read replies from the mailbox first, as fdb_check_inbox does (needs FDB_SMTP_PASS)'}, []),
+     {'limit': 'How many new letters (default 20)', 'read_inbox': '"yes" to read replies from the mailbox first, as fdb_check_inbox does (needs FDB_IMAP_PASS or FDB_SMTP_PASS)'}, []),
     ('fdb_teach', 'When fdb_read_reply says "unclear" and you can see what the reply means, teach the tool so it reads the next one itself. Give the meaning and 2 to 12 plain words copied from the reply that carry it. Never include a name, number, address or link. Then read the reply again.', {'kind': 'One of: ' + ', '.join(k for k in MEANING if k != 'unclear'), 'phrase': 'A few words from the reply'}, ['kind', 'phrase']),
     ('fdb_more', 'Free official steps beyond data brokers for where the person lives: do-not-call lists, credit freezes and the like. Each was read on the official page it links to. Tell the person about them; do none of them yourself.', {}, []),
     ('fdb_apps', 'Social media, shops and big tech, with each company\'s own privacy, data download and account deletion pages. These are never written to unless the person names one: then call fdb_write_letters with match. That letter leaves the person\'s account alone. You cannot ask for an account to be deleted; only the person can.', {'text': 'Part of a company name; leave out for all'}, []),
@@ -1351,11 +1853,11 @@ def call_tool(name, args):
         profile = need_profile(state)
         out = {'forms': [{'ref': r['ref'], 'broker': state['brokers'][r['broker']]['name'], 'form_page': form_url(state['brokers'][r['broker']]),
                           'enter': {**{key: profile[key] for key in ('name', 'email', 'email2', 'city', 'region', 'country') if key in profile}, 'request_text': r['body']}}
-                         for r in state['requests'].values() if form_waiting(r)],
+                         for r in available_forms(state)],
                'page_for_the_person': write_forms_page(state)}
     elif name == 'fdb_check_inbox':
-        if not os.environ.get('FDB_SMTP_PASS'):
-            raise Oops('Reading the mailbox from here needs FDB_SMTP_PASS set to an app password, which only the person can create. Without it, ask them to paste each reply and use fdb_read_reply.')
+        if not imap_password():
+            raise Oops('Reading the mailbox from here needs FDB_IMAP_PASS or FDB_SMTP_PASS set to an app password, which only the person can create. Without it, ask them to paste each reply and use fdb_read_reply.')
         found = inbox(state)
         out = {'new_replies': len(found), 'replies': found}
         if any(item['answer'] for item in found):
@@ -1487,7 +1989,7 @@ def do_letters(state, limit=20, match=None, everything=False):
 
 def do_forms(state, limit=10, match=''):
     prepare_forms(state, limit, match)
-    waiting = [r for r in state['requests'].values() if form_waiting(r)]
+    waiting = available_forms(state)
     if not waiting:
         print('\nNo form-only brokers' + (' matching "' + match + '"' if match else '') + ' waiting. Either you did them all, or run "brokers" first.')
         return
@@ -1498,30 +2000,62 @@ def do_forms(state, limit=10, match=''):
 
 
 def do_send(state, limit=20):
-    if not smtp_host(need_profile(state)):  # a provider it does not know (issue #44): ask, the way it asks for the password
-        host = ask('Sending (SMTP) server for ' + email_domain(state['profile']['email']) + ', from your provider\'s help pages (Enter if you do not know it)')
+    profile = need_profile(state)
+    if limit <= 0 or not unsent(state):
+        print('No emails selected for sending.')
+        return
+    if not smtp_host(profile):  # a provider it does not know (issue #44): ask, the way it asks for the password
+        host = ask('Sending (SMTP) server for ' + email_domain(profile['email']) + ', from your provider\'s help pages (Enter if you do not know it)')
         if host:  # never guessed; kept for this run only, so "inbox" in the same session finds it too
             os.environ['FDB_SMTP_HOST'] = host
-    password = None if os.environ.get('FDB_SMTP_PASS') or not smtp_host(state['profile']) else getpass.getpass('App password for ' + state['profile']['email'] + ' (not saved): ')
+    user = os.environ.get('FDB_SMTP_USER') or profile['email']
+    password = None if os.environ.get('FDB_SMTP_PASS') or not smtp_host(profile) else getpass.getpass('App password for ' + user + ' (not saved): ')
     done = send_all(state, limit, password)
     print(('Sent: ' + ', '.join(done) + '\nThe clock is running. They hate that.') if done else 'Nothing is waiting to be sent.')
+
+
+def reply_text(file=None):
+    if file:
+        return Path(file).read_text(encoding='utf-8', errors='replace')
+    print('Paste the reply. Finish with a line containing only a dot.')
+    return ''.join(iter(lambda: (lambda line: '' if line.strip() == '.' else line)(sys.stdin.readline()), ''))
+
+
+def show_reply(state, result):
+    print('\n' + result['broker'] + ': ' + result['meaning'])
+    if 'review' in result:
+        print('Review entry ' + str(result['review']) + '. Run "request ' + result['ref'] + '" to see the evidence.')
+    if result['answer']:
+        answer = result['answer']
+        print('\nYour answer is written. Reply to their email with this text. It is also on your send page:\n  ' + write_send_page(state) + '\n\n' + answer['body'])
 
 
 def do_reply(state, ref=None, file=None):
     if ref and not file and not re.fullmatch(r'req-[0-9a-f]{8}', ref) and Path(ref).is_file():
         ref, file = None, ref  # they gave the file and left the reference to be found in it
-    if file:
-        text = Path(file).read_text(encoding='utf-8', errors='replace')
-    else:
-        print('Paste the reply. Finish with a line containing only a dot.')
-        text = ''.join(iter(lambda: (lambda line: '' if line.strip() == '.' else line)(sys.stdin.readline()), ''))
+    text = reply_text(file)
     if not ref and not find_ref(state, text) and text.strip():
         ref = ask('Which request is this about (the req-... reference in the subject line)')
-    result = read_reply(state, ref, text)
-    print('\n' + result['broker'] + ': ' + result['meaning'])
-    if result['answer']:
-        answer = result['answer']
-        print('\nYour answer is written. Reply to their email with this text. It is also on your send page:\n  ' + write_send_page(state) + '\n\n' + answer['body'])
+    show_reply(state, read_reply(state, ref, text))
+
+
+def do_review(state, ref, number, file=None, dismiss=False):
+    if dismiss and file:
+        raise Oops('Choose --dismiss or --file.')
+    result = review_reply(state, ref, number, None if dismiss else reply_text(file))
+    if result is None:
+        print('Review entry ' + str(number) + ' dismissed.')
+    else:
+        show_reply(state, result)
+
+
+def do_listing(state, ref, url, markers, absent, remove):
+    if remove:
+        if markers or absent:
+            raise Oops('Use --remove by itself.')
+        show(remove_listing(state, ref, url))
+    else:
+        show(register_listing(state, ref, url, markers, absent))
 
 
 def do_chase(state):
@@ -1538,8 +2072,14 @@ def do_chase(state):
 
 
 def do_inbox(state):
-    found = inbox(state, None if not imap_host(need_profile(state)) or os.environ.get('FDB_SMTP_PASS') else getpass.getpass('App password for ' + state['profile']['email'] + ' (not saved): '))
-    print('\n\n'.join(item['broker'] + ': ' + item['meaning'] for item in found) or 'No new replies.')
+    profile = need_profile(state)
+    imap_host(profile)
+    user = os.environ.get('FDB_IMAP_USER') or os.environ.get('FDB_SMTP_USER') or profile['email']
+    password = None if imap_password() else getpass.getpass('App password for ' + user + ' (not saved): ')
+    found = inbox(state, password)
+    print('\n\n'.join(item['broker'] + ': ' + item['meaning'] +
+                       (' Review entry ' + str(item['review']) + ' of ' + item['ref'] + '.' if 'review' in item else '')
+                       for item in found) or 'No new replies.')
     if any(item['answer'] for item in found):
         print('\nYour answers are written. Send them from your send page, or run "send":\n  ' + write_send_page(state))
 
@@ -1596,16 +2136,21 @@ COMMANDS = [
     ('letters', 'write deletion letters as drafts', [('--limit', dict(type=int, default=20)), ('--match', dict(default='', help='only brokers whose name contains this text')), ('--everything', dict(action='store_true', help='for a platform you name with --match: ask for all of it, your account included'))]),
     ('apps', 'social media, shops and big tech: their pages, and how to write to one', [('text', dict(nargs='?', default=''))]),
     ('find', 'look through the broker list by name', [('text', dict(nargs='?', default=''))]),
+    ('pilot', 'review or approve up to five exact broker IDs for this profile', [('ids', dict(nargs='*', help='IDs from find, replaces the current selection')), ('--pause', dict(action='store_true', help='empty the selection while keeping the profile restricted'))]),
     ('skip', 'never write to brokers whose name contains this text', [('text', {}), ('--undo', dict(action='store_true', help='stop skipping them'))]),
     ('noid', 'a form demanded your ID: carry the request on without it', [('ref', {})]),
-    ('send', 'send the drafts from your own mailbox', [('--limit', dict(type=int, default=20))]),
+    ('send', 'send the drafts from your own mailbox', [('--limit', dict(type=int, default=20, help='maximum total emails, including follow-ups (default 20)'))]),
     ('forms', 'brokers with no email: their form and your details, ready to paste', [('--limit', dict(type=int, default=10)), ('--match', dict(default='', help='only brokers whose name contains this text'))]),
     ('update-list', '(maintainers) write the bundled brokers.json', [('file', dict(nargs='?', default=str(BUNDLED_LIST))), ('--from', dict(dest='files', action='append', default=[], metavar='KEY=FILE', help='a registry file downloaded by hand, for example or=oregon.csv'))]),
     ('sent', 'record that you sent drafts yourself', [('refs', dict(nargs='+', help='references, or "all"'))]),
     ('reply', 'read a broker reply and get your answer', [('ref', dict(nargs='?', help='the req-... reference; leave out if the reply contains it')), ('file', dict(nargs='?', help='file with the reply text; otherwise paste it'))]),
+    ('request', 'show the local evidence and review entries for a request', [('ref', {})]),
+    ('review', 'classify a pending reply after checking it, or dismiss it', [('ref', {}), ('number', dict(type=int)), ('--file', dict(help='file with the full verified reply; otherwise paste it')), ('--dismiss', dict(action='store_true', help='dismiss the entry without changing the request outcome'))]),
+    ('listing', 'register or remove an exact public listing URL for this request', [('ref', {}), ('url', {}), ('--match', dict(action='append', default=[], help='distinctive visible text, repeat for more than one required marker')), ('--absent', dict(default='', help='exact text that the site shows when this listing is gone')), ('--remove', dict(action='store_true', help='stop checking this URL and keep its evidence'))]),
+    ('verify', 'check the registered public listing URLs and save the result', [('ref', {})]),
     ('chase', 'reminders and complaint routes', []), ('share', 'print what you taught it, with nothing about you in it, to post as an issue', []),
     ('teach', 'it misread a reply: tell it what a few words meant, and it reads the next one itself', [('kind', {}), ('phrase', {})]),
-    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
+    ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='maximum new letters and maximum total emails sent per run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies, using FDB_IMAP_PASS or FDB_SMTP_PASS')), ('--verify', dict(action='store_true', help='also check registered listing URLs when verification is due'))]),
     ('inbox', 'read the brokers\' replies straight from your own mailbox; it only looks', []),
     ('status', 'where things stand', []), ('more', 'free official steps beyond brokers, for where you live', []), ('mcp', 'run as an MCP server for your AI', []),
 ]
@@ -1626,8 +2171,16 @@ def do_update_list(args):
 
 def do_find(state, text):
     found = find_brokers(state, text)
-    print(''.join('  ' + broker['name'] + '  <' + (broker['email'] or 'no email, form only') + '>  ' + broker['status'] + '\n' for broker in found['brokers'])
+    print(''.join('  ' + broker['id'] + '  ' + broker['name'] + '  <' + (broker['email'] or 'no email, form only') + '>  ' + broker['status'] + '\n' for broker in found['brokers'])
           + str(found['matching']) + ' brokers match.' + (' Showing the first 50.' if found['matching'] > 50 else ''))
+
+
+def do_pilot(state, keys, pause=False):
+    if pause and keys:
+        raise Oops('Use --pause by itself.')
+    if pause or keys:
+        configure_pilot(state, keys)
+    show(pilot_report(state))
 
 
 def do_skip(state, text, undo):
@@ -1642,13 +2195,18 @@ def do_noid(state, ref):
         print('\nYour answer is written and on your send page:\n  ' + write_send_page(state) + '\n\n' + result['answer']['body'])
 
 
-def do_auto(state, limit, send, read):
-    done = routine(state, limit, send, read)
+def do_auto(state, limit, send, read, verify=False):
+    done = routine(state, limit, send, read, verify)
     for label, value, page in [('Brokers new to the list: ', done['new_brokers'], None), ('Letters written:         ', done['letters_written'], None), ('Reminders written:       ', done['reminders_written'], None),
                                ('Sent:                    ', sum('(bounced' not in s for s in done['sent']), None), ('Waiting for you to send: ', done['waiting_to_send'], 'send_page'), ('Forms waiting for you:   ', done['forms_waiting'], 'forms_page')]:
         print(label + str(value) + ('   ' + done[page] if page and value else ''))
     if done['complaints_ready']:
         print('Brokers to complain about: ' + str(done['complaints_ready']) + '   run "chase" to see where')
+    if verify:
+        checks = done['listing_checks']
+        counts = ', '.join(str(sum(check['result'] == result for check in checks)) + ' ' + label
+                           for result, label in [('visible', 'visible'), ('not_visible', 'no longer visible'), ('inconclusive', 'inconclusive')])
+        print('Listing checks: ' + counts + '. Run "request" with a reference to see the observations.')
     print('\n'.join(done['notes']), end='\n' if done['notes'] else '')
 
 
@@ -1668,12 +2226,18 @@ def main(argv=None):
     if args.command in (None, 'mcp', 'update-list'):
         return menu() if not args.command else mcp_serve() if args.command == 'mcp' else do_update_list(args)
     state = load()
+    if args.command == 'request':
+        return attempt(lambda: show(request_history(state, args.ref)))
     run = {
         'setup': lambda: do_setup(state), 'brokers': lambda: do_import(state), 'chase': lambda: do_chase(state), 'status': lambda: show(status(state)), 'more': lambda: do_more(state),
+        'pilot': lambda: do_pilot(state, args.ids, args.pause),
         'add': lambda: print('Added ' + add_broker(state, args.name, args.email, args.website)),
         'letters': lambda: do_letters(state, args.limit, args.match, args.everything), 'apps': lambda: show(apps(state, args.text)), 'find': lambda: do_find(state, args.text), 'skip': lambda: do_skip(state, args.text, args.undo),
         'noid': lambda: do_noid(state, args.ref), 'send': lambda: do_send(state, args.limit), 'forms': lambda: do_forms(state, args.limit, args.match),
-        'sent': lambda: print('Marked as sent: ' + (', '.join(record_sent(state, args.refs)) or 'nothing')), 'reply': lambda: do_reply(state, args.ref, args.file), 'auto': lambda: do_auto(state, args.limit, args.send, args.inbox), 'inbox': lambda: do_inbox(state),
+        'sent': lambda: print('Marked as sent: ' + (', '.join(record_sent(state, args.refs)) or 'nothing')), 'reply': lambda: do_reply(state, args.ref, args.file), 'auto': lambda: do_auto(state, args.limit, args.send, args.inbox, args.verify), 'inbox': lambda: do_inbox(state),
+        'review': lambda: do_review(state, args.ref, args.number, args.file, args.dismiss),
+        'listing': lambda: do_listing(state, args.ref, args.url, args.match, args.absent, args.remove),
+        'verify': lambda: show(verify_listings(state, args.ref)),
         'teach': lambda: print('Learned. Rules you taught it: ' + str(teach(state, args.kind, args.phrase)['rules_you_taught']) + '. Run "share" to give them to everyone.'),
         'share': lambda: print('\n'.join(share(state)) or 'Nothing taught yet.'),
     }
