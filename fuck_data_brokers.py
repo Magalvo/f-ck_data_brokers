@@ -46,6 +46,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
@@ -165,10 +167,38 @@ NOTICE_DAYS = 7
 # ---------------------------------------------------------------- storage
 
 
+PROFILE_DIRECTORY = ContextVar('profile_directory', default=None)
+
+
+@contextmanager
+def profile_at(directory):
+    token = PROFILE_DIRECTORY.set(directory)
+    try:
+        yield
+    finally:
+        PROFILE_DIRECTORY.reset(token)
+
+
 def home():
-    path = Path(os.environ.get('FDB_HOME') or Path.home() / '.fuck_data_brokers')
+    path = Path(PROFILE_DIRECTORY.get() or os.environ.get('FDB_HOME') or Path.home() / '.fuck_data_brokers')
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+@contextmanager
+def profile_lock():
+    with (home() / '.state.lock').open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as problem:
+            raise Oops('This profile is busy in another operation. Try again when it finishes.') from problem
+        yield  # closing the file also releases the lock after an error or process exit
 
 
 def load():
@@ -687,14 +717,24 @@ def mail_port(protocol, default):
     return port
 
 
-def mail_tls_context(protocol):
+@dataclass(frozen=True)
+class MailEndpoint:
+    host: str
+    port: int
+    tls: str
+    user: str
+    cafile: str
+
+
+def mail_tls_context(protocol, endpoint=None):
     setting = 'FDB_' + protocol + '_CA_FILE'
-    cafile = os.environ.get(setting) or None
+    cafile = (endpoint.cafile if endpoint else os.environ.get(setting)) or None
     try:
         return ssl.create_default_context(cafile=cafile)
     except (OSError, ValueError) as problem:
         if cafile:
-            raise Oops('Could not load the certificate configured in ' + setting + ': ' + str(problem))
+            label = 'the mail settings' if endpoint else setting
+            raise Oops('Could not load the certificate configured in ' + label + ': ' + str(problem))
         raise
 
 
@@ -796,21 +836,27 @@ def mail_link(to, subject, body):
     return 'mailto:' + urllib.parse.quote(to) + '?subject=' + urllib.parse.quote(subject), True
 
 
-def smtp_send(profile, items, password=None, sent=lambda item, bounced=False: None):
-    """Send through your own mailbox. The password is read from the environment or asked for, and never saved.
-    The connection is encrypted and the server's identity is checked before the password is given.
-    `sent` is called after each email the server accepts, so a failure half way never causes a second copy,
-    and with bounced=True for one whose address the server says does not exist; the rest still go."""
-    if not smtp_host(profile):
+@contextmanager
+def smtp_session(profile, password=None, endpoint=None):
+    host = endpoint.host if endpoint else smtp_host(profile)
+    if not host:
         raise Oops('This tool does not know the sending server for ' + (email_domain(profile['email']) or 'your address') + '. Your provider\'s help pages list it (search its name and "SMTP server"). '
                    'Type it when "send" asks, or set FDB_SMTP_HOST to it. No server or app password? Use the send page instead; it needs nothing.')
-    host, port = smtp_host(profile), mail_port('SMTP', 587)
-    context, implicit = mail_tls_context('SMTP'), port == 465 or os.environ.get('FDB_SMTP_SSL') == '1'  # 465 is encrypted from the first byte (SMTPS); 587 upgrades with STARTTLS
+    port = endpoint.port if endpoint else mail_port('SMTP', 587)
+    implicit = endpoint.tls == 'ssl' if endpoint else port == 465 or os.environ.get('FDB_SMTP_SSL') == '1'
+    context = mail_tls_context('SMTP', endpoint)
+    user = endpoint.user if endpoint else os.environ.get('FDB_SMTP_USER') or profile['email']
     with (smtplib.SMTP_SSL(host, port, local_hostname='localhost', timeout=60, context=context) if implicit
           else smtplib.SMTP(host, port, local_hostname='localhost', timeout=60)) as server:  # your computer's name is never given; outlook.com also refuses some names
         if not implicit:
             server.starttls(context=context)
-        server.login(os.environ.get('FDB_SMTP_USER') or profile['email'], password or os.environ.get('FDB_SMTP_PASS') or '')
+        server.login(user, password or ('' if endpoint else os.environ.get('FDB_SMTP_PASS') or ''))
+        yield server
+
+
+def smtp_send(profile, items, password=None, sent=lambda item, bounced=False: None, *, endpoint=None):
+    """Record each SMTP acceptance or recipient refusal as soon as the server reports it."""
+    with smtp_session(profile, password, endpoint) as server:
         for number, item in enumerate(items):
             if number:
                 time.sleep(2)  # no need to look like the spammers we are writing to
@@ -1010,13 +1056,16 @@ def mark_sent(state, refs):
     return done + clear_mail(state, lambda item: item['ref'] in refs)
 
 
-def send_all(state, limit=20, password=None):
+def mail_batch(state, limit=20):
+    return sorted(unsent(state), key=lambda item: item['label'] == 'request')[:max(0, limit)]
+
+
+def send_all(state, limit=20, password=None, *, endpoint=None):
     """Send what is waiting: follow-ups first, then first letters, up to the total limit.
     Save each message as soon as the mail server accepts it.
     An address the server refuses is a bounce, as if they had written back, and never holds up the rest."""
     profile = need_profile(state)
-    items, done = unsent(state), []
-    items = sorted(items, key=lambda item: item['label'] == 'request')[:max(0, limit)]
+    items, done = mail_batch(state, limit), []
     if not items:
         return done
 
@@ -1042,10 +1091,10 @@ def send_all(state, limit=20, password=None):
         save(state)
 
     try:
-        smtp_send(profile, items, password, accepted)
+        smtp_send(profile, items, password, accepted, **({'endpoint': endpoint} if endpoint else {}))
     except (OSError, smtplib.SMTPException) as problem:
         if done:
-            raise Oops(str(len(done)) + ' sent and recorded, then it stopped: ' + explain(problem) + ' Run "send" again for the rest; nothing will be sent twice.')
+            raise Oops(str(len(done)) + ' sent and recorded or rejected, then it stopped: ' + explain(problem) + ' Check Sent before retrying the pending messages.')
         raise
     return done
 
@@ -1259,17 +1308,31 @@ def imap_password():
 
 
 @contextmanager
-def open_imap(host, ssl_context):
-    mode = (os.environ.get('FDB_IMAP_TLS') or 'ssl').strip().lower()
+def open_imap(host, ssl_context, endpoint=None):
+    mode = endpoint.tls if endpoint else (os.environ.get('FDB_IMAP_TLS') or 'ssl').strip().lower()
+    options = {'timeout': 15} if endpoint and sys.version_info >= (3, 9) else {}
     if mode == 'ssl':
-        with imaplib.IMAP4_SSL(host, mail_port('IMAP', 993), ssl_context=ssl_context) as box:
+        port = endpoint.port if endpoint else mail_port('IMAP', 993)
+        with imaplib.IMAP4_SSL(host, port, ssl_context=ssl_context, **options) as box:
             yield box
     elif mode == 'starttls':
-        with imaplib.IMAP4(host, mail_port('IMAP', 143)) as box:
+        port = endpoint.port if endpoint else mail_port('IMAP', 143)
+        with imaplib.IMAP4(host, port, **options) as box:
             box.starttls(ssl_context=ssl_context)
             yield box
     else:
         raise Oops('FDB_IMAP_TLS must be ssl or starttls.')
+
+
+@contextmanager
+def imap_session(profile, password=None, connect=open_imap, *, endpoint=None):
+    host = endpoint.host if endpoint else imap_host(profile)
+    user = endpoint.user if endpoint else os.environ.get('FDB_IMAP_USER') or os.environ.get('FDB_SMTP_USER') or profile['email']
+    options = {'endpoint': endpoint} if endpoint else {}
+    with connect(host, ssl_context=mail_tls_context('IMAP', endpoint), **options) as box:
+        box.login(user, password or ('' if endpoint else imap_password() or ''))
+        box.select('INBOX', readonly=True)
+        yield box
 
 
 def imap_day(stamp):
@@ -1324,7 +1387,7 @@ def trusted_dmarc(message, sender, authserv_id):
     return bool(match and match[1].strip('"') == domain)
 
 
-def inbox(state, password=None, connect=open_imap):
+def inbox(state, password=None, connect=open_imap, *, endpoint=None):
     """Read the brokers' replies straight from your own mailbox, the way a mail app does: this computer to your
     provider, nobody in between. It only looks, it changes nothing there, and it asks only for mail about your requests:
     mail whose subject carries one of your references, bounces, whose copy of your letter carries one, and mail from the
@@ -1334,7 +1397,7 @@ def inbox(state, password=None, connect=open_imap):
     linked to the request and a DMARC pass reported by the configured receiving service. A delivery failure must also
     quote an outgoing Message-ID. Messages that need manual review are recorded with an excerpt."""
     profile, out, seen = need_profile(state), [], set(state.get('read', []))
-    host, mine = imap_host(profile), {address.lower() for address in own_emails(profile)}
+    mine = {address.lower() for address in own_emails(profile)}
     authserv_id = os.environ.get('FDB_IMAP_AUTHSERV_ID', '').strip().lower()
     sent = {ref: r for ref, r in state['requests'].items() if r['sent_at'] and r['state'] != 'draft' and pilot_allows(state, r['broker'])}
     domains = {}
@@ -1343,10 +1406,7 @@ def inbox(state, password=None, connect=open_imap):
         if domain and request['state'] not in CLOSED and domain not in SHARED_MAIL | {a.split('@')[-1] for a in mine}:
             domains.setdefault(domain, []).append(ref)
     try:
-        with connect(host, ssl_context=mail_tls_context('IMAP')) as box:
-            box.login(os.environ.get('FDB_IMAP_USER') or os.environ.get('FDB_SMTP_USER') or profile['email'],
-                      password or imap_password() or '')
-            box.select('INBOX', readonly=True)
+        with imap_session(profile, password, connect, endpoint=endpoint) as box:
             # One search for everything since the first letter went out, and three header lines of each; the matching is
             # done here. Two requests to the server however many letters are out, and a message read before is not
             # downloaded again. Nothing that came before a letter is an answer to it.
@@ -1821,6 +1881,11 @@ def record_sent(state, refs):
 
 
 def call_tool(name, args):
+    with profile_lock():
+        return call_tool_locked(name, args)
+
+
+def call_tool_locked(name, args):
     state = load()
     simple = {
         'fdb_status': lambda: status(state), 'fdb_import_brokers': lambda: {**load_brokers(state), 'credit': REGISTRY_CREDIT},
@@ -2124,9 +2189,13 @@ def menu():
             return
         if not choice.isdigit() or not 1 <= int(choice) <= len(MENU):
             continue
-        state = load()
-        attempt(lambda: MENU[int(choice) - 1][2](state), '\n')
-        save(state)
+        try:
+            with profile_lock():
+                state = load()
+                attempt(lambda: MENU[int(choice) - 1][2](state), '\n')
+                save(state)
+        except Oops as problem:
+            print(str(problem))
 
 
 # Every command: its name, what it does, and what it takes.
@@ -2225,9 +2294,17 @@ def main(argv=None):
             pass
     if args.command in (None, 'mcp', 'update-list'):
         return menu() if not args.command else mcp_serve() if args.command == 'mcp' else do_update_list(args)
-    state = load()
     if args.command == 'request':
-        return attempt(lambda: show(request_history(state, args.ref)))
+        return attempt(lambda: show(request_history(load(), args.ref)))
+    try:
+        with profile_lock():
+            return run_command(args, load())
+    except (Oops, OSError) as problem:
+        print(str(problem) if isinstance(problem, Oops) else explain(problem))
+        return 1
+
+
+def run_command(args, state):
     run = {
         'setup': lambda: do_setup(state), 'brokers': lambda: do_import(state), 'chase': lambda: do_chase(state), 'status': lambda: show(status(state)), 'more': lambda: do_more(state),
         'pilot': lambda: do_pilot(state, args.ids, args.pause),
@@ -2241,7 +2318,9 @@ def main(argv=None):
         'teach': lambda: print('Learned. Rules you taught it: ' + str(teach(state, args.kind, args.phrase)['rules_you_taught']) + '. Run "share" to give them to everyone.'),
         'share': lambda: print('\n'.join(share(state)) or 'Nothing taught yet.'),
     }
-    return (attempt(run[args.command]), save(state))[0]
+    outcome = attempt(run[args.command])
+    save(state)
+    return outcome
 
 
 if __name__ == '__main__':

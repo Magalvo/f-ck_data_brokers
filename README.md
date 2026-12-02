@@ -78,6 +78,17 @@ You get a menu. Go down the list:
 
 Every menu item is also a command, if you prefer: `python fuck_data_brokers.py --help`.
 
+## Windows desktop interface
+
+With the Proton Bridge running, start the desktop interface from the repository with `python fdb_gui.py`. Use a Python installation with Tkinter. It uses `FDB_HOME` if set, or asks you to choose a profile folder. You can also pass `--home PATH` to open a specific profile.
+
+1. **Configuração** — Save your pilot profile and the connection settings shown by the Bridge. Select the exported public certificate `cert.pem`. Test SMTP and IMAP independently. Enter the Bridge password once per session.
+2. **Teste de correio** — Send a neutral message to a second mailbox you control and check that the recipient sees the dedicated Proton address. Reply with the subject intact and use **Procurar resposta** to find it.
+3. **Piloto** — Search the catalog, approve up to five brokers, prepare drafts, then review and confirm the email batch. Forms are submitted manually.
+4. **Acompanhamento** — Read and review replies, prepare follow-ups and check already known public listing URLs. The request history is shared with the CLI.
+
+Use the same profile folder to move between the CLI and the desktop interface. The desktop interface saves non-secret Bridge settings in `gui_settings.json` in that folder. Each operation is initiated from the interface.
+
 ## Sending the letters, for free
 
 You do not need to pay for an email service. Pick whichever is easier.
